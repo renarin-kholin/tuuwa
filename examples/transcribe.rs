@@ -1,4 +1,4 @@
-//! Plays a WAV file through the speech pipeline in real time, without a window.
+//! Plays a WAV file through the whole pipeline in real time, without a window.
 //!
 //! Every line starts with the seconds since playback began, which makes this
 //! useful for judging latency and accuracy after changing the pipeline.
@@ -7,17 +7,19 @@
 //! cargo run --release --example transcribe -- conversation.wav en
 //! ```
 
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use sherpa_onnx::Wave;
 use tracing_subscriber::EnvFilter;
 use tuuwa::audio::SAMPLE_RATE;
 use tuuwa::language::Language;
 use tuuwa::models::ModelStore;
 use tuuwa::speech::{Pipeline, Session, SpeechEvent};
-use tuuwa::translation::{Request, Subject, Translator};
+use tuuwa::transcript::Transcript;
+use tuuwa::translation::{self, Subject, TranslationEvent};
 
 /// Audio sent at once, similar to what PipeWire delivers.
 const CHUNK: usize = SAMPLE_RATE as usize / 50;
@@ -28,14 +30,12 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     whisper_rs::install_logging_hooks();
+
     let mut arguments = std::env::args().skip(1);
-    let path = arguments
-        .next()
-        .context("usage: transcribe <file.wav> [target language code]")?;
-    let target = match arguments.next() {
-        Some(code) => Some(Language::from_code(&code).context("unknown target language")?),
-        None => None,
+    let (Some(path), Some(target)) = (arguments.next(), arguments.next()) else {
+        bail!("usage: transcribe <file.wav> <target language code>");
     };
+    let target = Language::from_code(&target).context("unknown target language")?;
 
     let wave = Wave::read(&path).with_context(|| format!("could not read {path}"))?;
     ensure!(
@@ -47,10 +47,29 @@ fn main() -> Result<()> {
 
     let models = ModelStore::open_default()?;
     let mut pipeline = Pipeline::load(&models)?;
-    let translator = Translator::load(&models.translation())?;
+    let (requests, request_queue) = mpsc::channel();
+    let (events, translations) = async_channel::unbounded();
+    translation::spawn(models, request_queue, events)?;
+    ensure!(
+        translations.recv_blocking()? == TranslationEvent::Ready,
+        "the translation model could not be loaded"
+    );
+
+    let start = Instant::now();
+    let printer = thread::spawn(move || {
+        while let Ok(event) = translations.recv_blocking() {
+            let elapsed = start.elapsed().as_secs_f32();
+            match event {
+                TranslationEvent::Translated { request, text } => match request.subject {
+                    Subject::Sentence(index) => println!("{elapsed:6.2}  #{index:<3} = {text}"),
+                    Subject::Draft(index) => println!("{elapsed:6.2}  draft #{index} = {text}"),
+                },
+                other => println!("{elapsed:6.2}  {other:?}"),
+            }
+        }
+    });
 
     let (sender, audio) = async_channel::unbounded();
-    let start = Instant::now();
     let player = thread::spawn(move || {
         for (index, chunk) in samples.chunks(CHUNK).enumerate() {
             let due = Duration::from_secs_f64(((index + 1) * CHUNK) as f64 / SAMPLE_RATE as f64);
@@ -66,45 +85,39 @@ fn main() -> Result<()> {
         language: None,
         forget_speakers: false,
     };
-    let mut translations = Ok(());
+    let mut transcript = Transcript::new(target);
     pipeline.run(session, |event| {
-        let elapsed = start.elapsed().as_secs_f32();
-        match event {
-            SpeechEvent::Draft { text, .. } if !text.is_empty() => {
-                println!("{elapsed:6.2}  draft      {text}");
+        let elapsed = start.elapsed();
+        let seconds = elapsed.as_secs_f32();
+        let request = match event {
+            SpeechEvent::Draft { text, language } => {
+                if !text.is_empty() {
+                    println!("{seconds:6.2}  draft {text}");
+                }
+                transcript.set_draft(text, language)
             }
             SpeechEvent::Sentence {
                 text,
                 language,
                 speaker,
             } => {
-                let speaker = speaker.map_or("?".into(), |speaker| (speaker.0 + 1).to_string());
+                let index = transcript.entries().len();
+                let name = transcript.speaker_name(speaker);
                 let code = language.map_or("??", Language::code);
-                println!("{elapsed:6.2}  SPEAKER {speaker}  [{code}] {text}");
-                if let (Some(from), Some(to)) = (language, target)
-                    && from != to
-                {
-                    let request = Request {
-                        subject: Subject::Sentence(0),
-                        text,
-                        from,
-                        to,
-                        generation: 0,
-                    };
-                    match translator.translate(&[request]) {
-                        Ok(texts) => println!(
-                            "{:6.2}             [{}] {}",
-                            start.elapsed().as_secs_f32(),
-                            to.code(),
-                            texts.concat()
-                        ),
-                        Err(error) => translations = Err(error),
-                    }
-                }
+                println!("{seconds:6.2}  #{index:<3} {name} [{code}] {text}");
+                transcript.push(text, language, speaker, elapsed)
             }
-            _ => {}
+            SpeechEvent::Ready | SpeechEvent::Failed(_) => None,
+        };
+        if let Some(request) = request {
+            // Fails only if translation did, which the printer reports.
+            let _ = requests.send(request);
         }
     })?;
+
+    // Closing the channel lets the translation thread finish what is left.
+    drop(requests);
     player.join().expect("the player does not panic");
-    translations
+    printer.join().expect("the printer does not panic");
+    Ok(())
 }

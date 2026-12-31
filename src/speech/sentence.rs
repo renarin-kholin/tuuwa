@@ -23,10 +23,12 @@ pub fn sentence_ends(text: &str) -> Vec<usize> {
         {
             end = index + next.len_utf8();
         }
-        let followed_by_space = text[end..].chars().next().is_none_or(char::is_whitespace);
+        let next = text[end..].chars().next();
+        let followed_by_space = next.is_none_or(char::is_whitespace);
         let ends_sentence = match char {
             '.' => followed_by_space && !ends_with_abbreviation(&text[..start]),
-            '!' | '?' | '…' => followed_by_space,
+            '!' | '?' => followed_by_space || next.is_some_and(is_unspaced),
+            '…' => followed_by_space,
             // Scripts with these marks do not separate sentences with spaces.
             _ => true,
         };
@@ -55,6 +57,18 @@ fn is_terminator(char: char) -> bool {
             | '။'
             | '។'
     )
+}
+
+/// Whether a character belongs to a script that does not put spaces between
+/// sentences: Chinese, Japanese, Thai, Lao, Burmese or Khmer.
+fn is_unspaced(char: char) -> bool {
+    matches!(char,
+        '\u{3000}'..='\u{30FF}'
+        | '\u{3400}'..='\u{9FFF}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{0E00}'..='\u{0EFF}'
+        | '\u{1000}'..='\u{109F}'
+        | '\u{1780}'..='\u{17FF}')
 }
 
 fn is_closing(char: char) -> bool {
@@ -103,6 +117,10 @@ mod tests {
     #[test]
     fn splits_scripts_without_spaces() {
         assert_eq!(split("你好。你好吗？很好"), ["你好。", "你好吗？", "很好"]);
+        assert_eq!(
+            split("賛成!なんで?それはともかく……開けて!"),
+            ["賛成!", "なんで?", "それはともかく……開けて!"]
+        );
         assert_eq!(split("नमस्ते। आप कैसे हैं?"), ["नमस्ते।", "आप कैसे हैं?"]);
     }
 

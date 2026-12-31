@@ -122,6 +122,7 @@ impl<T: Clone + PartialEq> SelectItem for LanguageItem<T> {
 pub fn target_languages() -> LanguageItems<Language> {
     let items: Vec<_> = Language::all()
         .iter()
+        .filter(|language| language.translation_name().is_some())
         .map(|language| LanguageItem {
             title: language.name(),
             value: *language,

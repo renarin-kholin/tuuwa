@@ -19,6 +19,8 @@ pub struct ModelsReady;
 
 pub struct Setup {
     models: ModelStore,
+    /// Bytes to download, including what an earlier attempt already received.
+    total: u64,
     state: State,
 }
 
@@ -45,12 +47,14 @@ impl EventEmitter<ModelsReady> for Setup {}
 impl Setup {
     pub fn new(models: ModelStore) -> Self {
         Self {
+            total: models.missing_size(),
             models,
             state: State::Idle,
         }
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.total = self.models.missing_size();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (progress, updates) = async_channel::bounded(1);
         let download = cx.background_spawn({
@@ -104,7 +108,7 @@ impl Setup {
 
 impl Render for Setup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let total = ModelStore::total_size();
+        let total = self.total;
         let muted = cx.theme().muted_foreground;
         let start = |label: &'static str| {
             Button::new("download")
@@ -134,7 +138,7 @@ impl Render for Setup {
                     .child(format!(
                         "Tuuwa listens, transcribes and translates on this computer. \
                          Nothing you hear or say leaves it. \
-                         To get started, it needs to download its models once ({}).",
+                         Before it can start, it needs to download models once ({}).",
                         format_size(total)
                     )),
             )
@@ -146,7 +150,7 @@ impl Render for Setup {
                         .gap_2()
                         .child(
                             Progress::new("progress")
-                                .value(download.received as f32 / total as f32 * 100.),
+                                .value(download.received as f32 / total.max(1) as f32 * 100.),
                         )
                         .child(
                             h_flex()
