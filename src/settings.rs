@@ -10,6 +10,8 @@ use tracing::warn;
 use crate::language::Language;
 use crate::models::ModelChoice;
 
+pub const DEFAULT_HISTORY_WIDTH: f32 = 280.;
+
 /// What Tuuwa is mainly used for, which decides what guidance to show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +87,9 @@ pub struct Settings {
     pub microphone: Option<String>,
     /// `None` until the user was asked.
     pub purpose: Option<Purpose>,
+    pub shows_history: bool,
+    /// The width of the list of conversations.
+    pub history_width: f32,
     pub saves_conversations: bool,
     pub checks_for_updates: bool,
     /// Whether to have an entry in the application menu, and thereby an icon.
@@ -106,6 +111,8 @@ struct Stored {
     spoken: Option<String>,
     microphone: Option<String>,
     purpose: Option<Purpose>,
+    show_history: bool,
+    history_width: Option<f32>,
     save_conversations: Option<bool>,
     check_for_updates: Option<bool>,
     show_in_menu: Option<bool>,
@@ -143,6 +150,8 @@ impl Settings {
             spoken: self.spoken.map(|language| language.code().to_owned()),
             microphone: self.microphone.clone(),
             purpose: self.purpose,
+            show_history: self.shows_history,
+            history_width: Some(self.history_width),
             save_conversations: Some(self.saves_conversations),
             check_for_updates: Some(self.checks_for_updates),
             show_in_menu: Some(self.shows_in_menu),
@@ -173,6 +182,8 @@ impl From<Stored> for Settings {
             spoken: parse(stored.spoken),
             microphone: stored.microphone,
             purpose: stored.purpose,
+            shows_history: stored.show_history,
+            history_width: stored.history_width.unwrap_or(DEFAULT_HISTORY_WIDTH),
             saves_conversations: stored.save_conversations.unwrap_or(true),
             checks_for_updates: stored.check_for_updates.unwrap_or(true),
             shows_in_menu: stored.show_in_menu.unwrap_or(true),

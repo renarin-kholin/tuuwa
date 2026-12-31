@@ -9,15 +9,20 @@ use async_channel::{Receiver, Sender};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, FollowMode, FontWeight, Hsla,
-    ListAlignment, ListState, SharedString, Subscription, Task, Window, div, hsla, list, px,
+    AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight,
+    Hsla, ListAlignment, ListState, Pixels, Role, SharedString, Subscription, Task, Window, div,
+    hsla, list, px, rems,
 };
 use jiff::Timestamp;
 use tracing::{error, warn};
@@ -26,10 +31,11 @@ use super::captions::{self, Caption};
 use super::guide;
 use super::history::{History, HistoryEvent, describe_date};
 use super::pickers::{
-    LanguageItems, MicrophoneItems, SourceItems, microphone_items, source_items, spoken_languages,
-    target_languages,
+    LanguageItems, MicrophoneItems, SourceItems, microphone_items, source_items, source_row,
+    spoken_languages, target_languages,
 };
 use super::settings::{SettingsEvent, SettingsPage};
+use super::{GoBack, NewConversation, raised};
 use crate::audio::{AudioEvent, AudioService, AudioSource, SourceId, SourceKind, Track};
 use crate::desktop;
 use crate::history::{Conversation, ConversationId, Library};
@@ -45,6 +51,10 @@ use crate::update::{self, Update};
 const SAVE_DELAY: Duration = Duration::from_secs(2);
 /// How long captions stay after they were spoken.
 const CAPTION_DURATION: Duration = Duration::from_secs(8);
+/// How long to confirm that something was copied.
+const COPIED_DURATION: Duration = Duration::from_secs(2);
+/// The widest a conversation gets, as longer lines are tiring to read.
+const READING_WIDTH: Pixels = px(880.);
 /// Finished sentences shown as captions at most.
 const CAPTION_COUNT: usize = 2;
 
@@ -75,12 +85,15 @@ pub struct Workspace {
 
     library: Library,
     history: Entity<History>,
-    shows_history: bool,
     /// Saves the current conversation after a while.
     saving: Option<Task<()>>,
     captions: Option<AnyWindowHandle>,
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     updating: Option<Updating>,
+    /// Whether the start screen lists output devices, which few people need.
+    shows_devices: bool,
+    /// Confirms for a moment that the conversation was copied.
+    copied: Option<Task<()>>,
 
     source_select: Entity<SelectState<SourceItems>>,
     microphone_select: Entity<SelectState<MicrophoneItems>>,
@@ -177,6 +190,7 @@ impl Workspace {
         this.audio = audio.ok();
         this.problem = problem;
         this._tasks = tasks;
+        this.refresh_history(cx);
         // Nobody who builds Tuuwa themselves needs to be told about releases.
         if this.settings.checks_for_updates && !cfg!(debug_assertions) {
             Self::check_for_updates(cx);
@@ -216,7 +230,7 @@ impl Workspace {
         });
         let subscriptions = vec![
             cx.subscribe(&history, |this, _, event, cx| {
-                this.on_history_event(event, cx)
+                this.on_history_event(event, cx);
             }),
             // Whichever way the application ends, nothing must be lost.
             cx.on_release(|this, _| this.save()),
@@ -266,11 +280,12 @@ impl Workspace {
             renaming: None,
             library,
             history,
-            shows_history: false,
             saving: None,
             captions: None,
             settings_page: None,
             updating: None,
+            shows_devices: false,
+            copied: None,
             source_select,
             microphone_select,
             spoken_select,
@@ -320,6 +335,9 @@ impl Workspace {
             AudioEvent::Disconnected(message) => {
                 self.stop();
                 self.audio = None;
+                // There is nothing left to listen to.
+                self.source = None;
+                self.update_sources(Vec::new(), window, cx);
                 self.problem = Some(format!("Lost the connection to PipeWire: {message}").into());
             }
         }
@@ -347,6 +365,9 @@ impl Workspace {
                 self.source = Some(current.clone());
             }
         }
+        if self.source.is_none() {
+            self.source = self.only_app().cloned();
+        }
         let selected = self.source.as_ref().map(|source| source.id);
         self.source_select.update(cx, |select, cx| {
             select.set_items(source_items(&self.sources), window, cx);
@@ -361,6 +382,22 @@ impl Workspace {
         });
     }
 
+    /// The app to follow, if there is no doubt which one it is.
+    fn only_app(&self) -> Option<&AudioSource> {
+        if !guide::source_kinds(self.purpose()).contains(&SourceKind::Application) {
+            return None;
+        }
+        let mut apps = self
+            .sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Application);
+        apps.next().filter(|_| apps.next().is_none())
+    }
+
+    fn purpose(&self) -> Purpose {
+        self.settings.purpose.unwrap_or_default()
+    }
+
     /// The user's microphone, if it is wanted and connected.
     fn microphone(&self) -> Option<&AudioSource> {
         let name = self.settings.microphone.as_ref()?;
@@ -368,6 +405,10 @@ impl Workspace {
             .sources
             .iter()
             .find(|source| source.kind == SourceKind::Microphone && source.name == *name)?;
+        // Someone else's voice in the room is not the user's.
+        if self.purpose() == Purpose::Room {
+            return None;
+        }
         // It must not be heard twice.
         let is_followed = self
             .source
@@ -525,10 +566,25 @@ impl Workspace {
         cx.notify();
     }
 
-    fn select_purpose(&mut self, purpose: Purpose, cx: &mut Context<Self>) {
+    fn select_purpose(&mut self, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.purpose = Some(purpose);
         self.save_settings();
+        self.drop_unlisted_source();
+        self.update_sources(self.sources.clone(), window, cx);
         cx.notify();
+    }
+
+    /// Whatever cannot be seen anymore must not remain selected.
+    fn drop_unlisted_source(&mut self) {
+        let kinds = guide::source_kinds(self.purpose());
+        self.source.take_if(|source| !kinds.contains(&source.kind));
+    }
+
+    /// Selects a source from the list on the start screen.
+    fn choose_source(&mut self, id: SourceId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_source(Some(id), cx);
+        self.source_select
+            .update(cx, |select, cx| select.set_selected_value(&id, window, cx));
     }
 
     fn select_spoken(&mut self, language: Option<Language>, cx: &mut Context<Self>) {
@@ -757,7 +813,10 @@ impl Workspace {
         self.problem = Some(format!("Could not use the new model: {reason}").into());
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_page.is_some() {
+            return;
+        }
         let (models, settings) = (self.models.clone(), self.settings.clone());
         let page = cx.new(|_| SettingsPage::new(models, settings));
         let subscription = cx.subscribe_in(&page, window, |this, _, event, window, cx| {
@@ -825,8 +884,12 @@ impl Workspace {
     }
 
     /// Begins a new conversation. The last one can be found in the history.
-    fn start_over(&mut self, cx: &mut Context<Self>) {
+    pub fn start_over(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.transcript.is_empty() {
+            return;
+        }
         self.save();
+        self.show_current(cx);
         self.transcript.clear();
         self.renaming = None;
         self.started = None;
@@ -836,6 +899,7 @@ impl Workspace {
             self.start();
         }
         self.refresh_history(cx);
+        cx.notify();
     }
 
     /// The current conversation as it should be saved, if it should be.
@@ -874,27 +938,66 @@ impl Workspace {
     }
 
     fn refresh_history(&self, cx: &mut Context<Self>) {
-        if self.shows_history {
+        if self.settings.shows_history {
             let current = self.to_save().map(|(id, _)| id);
             self.history
                 .update(cx, |history, cx| history.refresh(current, cx));
         }
     }
 
-    fn toggle_history(&mut self, cx: &mut Context<Self>) {
-        self.shows_history = !self.shows_history;
+    pub fn toggle_history(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_settings(
+            |settings| settings.shows_history = !settings.shows_history,
+            cx,
+        );
         self.refresh_history(cx);
+    }
+
+    pub fn search_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page = None;
+        if !self.settings.shows_history {
+            self.toggle_history(window, cx);
+        }
+        self.history
+            .update(cx, |history, cx| history.focus_search(window, cx));
         cx.notify();
+    }
+
+    pub fn toggle_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.captions.is_some() {
+            self.close_captions(cx);
+        } else {
+            self.open_captions(window, cx);
+        }
+    }
+
+    /// Leaves whatever was opened last.
+    pub fn go_back(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming.take().is_none() && self.settings_page.take().is_none() {
+            self.show_current(cx);
+        }
+        cx.notify();
+    }
+
+    fn show_current(&mut self, cx: &mut Context<Self>) {
+        if self.opened.is_some() {
+            self.open(None);
+            self.history.update(cx, |history, cx| history.deselect(cx));
+        }
+    }
+
+    /// Whether the history, the captions and the settings are open.
+    pub fn open_parts(&self) -> (bool, bool, bool) {
+        (
+            self.settings.shows_history,
+            self.captions.is_some(),
+            self.settings_page.is_some(),
+        )
     }
 
     fn on_history_event(&mut self, event: &HistoryEvent, cx: &mut Context<Self>) {
         match event {
             HistoryEvent::Open(id) => self.open(id.clone()),
-            HistoryEvent::SavingChanged(is_saving) => {
-                let is_saving = *is_saving;
-                self.change_settings(|settings| settings.saves_conversations = is_saving, cx);
-                self.save();
-            }
         }
         cx.notify();
     }
@@ -923,7 +1026,7 @@ impl Workspace {
     }
 
     /// Lets the user choose where to store the shown conversation as a text file.
-    fn export(&mut self, cx: &mut Context<Self>) {
+    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let conversation = match &self.opened {
             Some(opened) => opened.conversation.clone(),
             None => Conversation::new(
@@ -938,22 +1041,35 @@ impl Workspace {
             .or_else(dirs::home_dir)
             .unwrap_or_default();
         let path = cx.prompt_for_new_path(&directory, Some(&conversation.file_name()));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let result = match path.await {
-                Ok(Ok(Some(path))) => fs::write(path, text).map_err(Into::into),
+                Ok(Ok(Some(path))) => fs::write(&path, text).map(|()| path).map_err(Into::into),
                 Ok(Err(error)) => Err(error),
                 // The user changed their mind.
-                Ok(Ok(None)) | Err(_) => Ok(()),
+                Ok(Ok(None)) | Err(_) => return,
             };
-            if let Err(error) = result {
-                // Fails only if the window was closed in the meantime.
-                let _ = this.update(cx, |this, cx| {
-                    this.problem = Some(format!("Could not export: {error:#}").into());
-                    cx.notify();
-                });
-            }
+            let notification = match result {
+                Ok(path) => Notification::success(format!("Saved to {}", path.display())),
+                Err(error) => Notification::error(format!("Could not export: {error:#}")),
+            };
+            // Fails only if the window was closed in the meantime.
+            let _ = cx.update(|window, cx| window.push_notification(notification, cx));
         })
         .detach();
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.shown().to_plain_text();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_DURATION).await;
+            // Fails only if the window was closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn source_name(&self) -> String {
@@ -1042,13 +1158,20 @@ impl Workspace {
     ) {
         let name = self.shown().speaker_name(Some(speaker));
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            // Most people want to replace the whole name.
+            input.select_all(window, cx);
+        });
         let subscription = cx.subscribe(&input, |this, input, event, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
                 && let Some(renaming) = this.renaming.take()
             {
                 let name = input.read(cx).value();
-                this.rename_speaker(renaming.speaker, &name, cx);
+                let is_changed = name != this.shown().speaker_name(Some(renaming.speaker));
+                if is_changed {
+                    this.rename_speaker(renaming.speaker, &name, cx);
+                }
                 cx.notify();
             }
         });
@@ -1074,105 +1197,427 @@ impl Workspace {
         }
     }
 
-    /// Says which saved conversation is shown, and leads back to the current one.
-    fn render_opened(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let opened = self.opened.as_ref()?;
-        let Conversation {
-            source, started, ..
-        } = &opened.conversation;
-        Some(
-            h_flex()
-                .justify_between()
-                .gap_3()
-                .px_4()
-                .py_2()
-                .bg(cx.theme().muted)
-                .text_sm()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{source}, {}", describe_date(*started))),
-                )
+    /// What is shown, what goes on, and what can be done with the conversation.
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let speakers = self.shown().speaker_count();
+        let title = match &self.opened {
+            Some(opened) => h_flex()
+                .min_w_0()
+                .gap_2()
                 .child(
                     Button::new("back")
                         .outline()
                         .small()
-                        .icon(IconName::Radio)
-                        .label("Current conversation")
+                        .icon(IconName::ArrowLeft)
+                        .label(if self.listening == Listening::Stopped {
+                            "Back"
+                        } else {
+                            "Back to live"
+                        })
+                        .tooltip_with_action("Back to the current conversation", &GoBack, None)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open(None);
-                            this.history.update(cx, |history, cx| history.deselect(cx));
+                            this.show_current(cx);
                             cx.notify();
                         })),
-                ),
-        )
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_stopped = self.listening == Listening::Stopped;
-        let field = |label: &'static str, control: AnyElement| {
-            v_flex()
-                .gap_1()
-                .min_w_0()
+                )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(opened.conversation.source.clone()),
                 )
-                .child(control)
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(muted)
+                        .child(describe_date(opened.conversation.started)),
+                ),
+            None => self.render_status(cx),
         };
+        h_flex()
+            .h(px(44.))
+            .flex_shrink_0()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .border_b_1()
+            .border_color(border)
+            .text_sm()
+            .child(title.when(speakers > 0, |this| {
+                let noun = if speakers == 1 { "speaker" } else { "speakers" };
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(format!("{speakers} {noun}")),
+                )
+            }))
+            .child(self.render_actions(cx))
+    }
+
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_entries = !self.shown().entries().is_empty();
+        let (copy_icon, copy_label) = if self.copied.is_some() {
+            (IconName::Check, "Copied")
+        } else {
+            (IconName::Copy, "Copy")
+        };
+        let button = |id: &'static str, icon, label: &'static str| {
+            Button::new(id).ghost().small().icon(icon).label(label)
+        };
+        h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                button("copy", copy_icon, copy_label)
+                    .tooltip("Copy the whole conversation")
+                    .disabled(!has_entries)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+            )
+            .child(
+                button("export", IconName::FileDown, "Export")
+                    .tooltip("Store the conversation as a text file")
+                    .disabled(!has_entries)
+                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+            )
+            .when(self.opened.is_none(), |this| {
+                this.child(
+                    button("new", IconName::Plus, "New")
+                        .tooltip_with_action(
+                            if self.settings.saves_conversations {
+                                "Start a new conversation. This one stays in the list."
+                            } else {
+                                "Start a new conversation. This one is not saved."
+                            },
+                            &NewConversation,
+                            None,
+                        )
+                        .disabled(self.transcript.is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_over(window, cx);
+                        })),
+                )
+            })
+    }
+
+    /// The controls while a conversation goes on. What is heard comes first, then what
+    /// happens to it.
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let source = Select::new(&self.source_select)
             .placeholder("Choose an app or device")
             .search_placeholder("Search")
             .accessibility_label("Listen to")
-            .menu_width(px(420.))
-            .into_any_element();
-        let microphone = Select::new(&self.microphone_select)
-            .placeholder("Not included")
-            .accessibility_label("Your microphone")
-            .menu_width(px(320.))
-            .into_any_element();
-        let spoken = Select::new(&self.spoken_select)
-            .search_placeholder("Search")
-            .accessibility_label("Spoken language")
-            .into_any_element();
-        let target = Select::new(&self.target_select)
-            .search_placeholder("Search")
-            .accessibility_label("Translate to")
-            .into_any_element();
-
+            .menu_width(px(420.));
+        let button = if self.listening == Listening::Stopped {
+            Button::new("start")
+                .primary()
+                .icon(IconName::Play)
+                .label(if self.transcript.is_empty() {
+                    "Start"
+                } else {
+                    "Continue"
+                })
+                .disabled(self.source.is_none() || self.audio.is_none())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start();
+                    cx.notify();
+                }))
+        } else {
+            Button::new("stop")
+                .danger()
+                .icon(IconName::Square)
+                .label("Stop")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.stop();
+                    cx.notify();
+                }))
+        };
         h_flex()
+            // Two rows are better than controls too narrow to read.
+            .flex_wrap()
             .items_end()
-            .gap_3()
+            .gap_x_4()
+            .gap_y_2()
             .px_4()
             .py_3()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(field("Listen to", source).flex_1())
-            .child(field("Your voice", microphone).w(px(170.)))
-            .child(field("Spoken", spoken).w(px(140.)))
-            .child(field("Translate to", target).w(px(140.)))
-            .child(if is_stopped {
-                Button::new("start")
-                    .primary()
-                    .icon(IconName::Play)
-                    .label("Start")
-                    .disabled(self.source.is_none() || self.audio.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start();
-                        cx.notify();
-                    }))
-            } else {
-                Button::new("stop")
-                    .icon(IconName::Square)
-                    .label("Stop")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.stop();
-                        cx.notify();
-                    }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(rems(18.))
+                    .gap_2()
+                    .child(field("Listen to", source, cx).flex_grow(1.).w(px(200.)))
+                    .when(self.purpose() != Purpose::Room, |this| {
+                        this.child(field("Your voice", self.microphone_field(), cx).w(px(150.)))
+                    }),
+            )
+            .child(self.render_languages(cx).flex_1().min_w(rems(16.)))
+            .child(button)
+    }
+
+    fn microphone_field(&self) -> Select<MicrophoneItems> {
+        Select::new(&self.microphone_select)
+            .placeholder("Not included")
+            .accessibility_label("Your microphone")
+            .menu_width(px(320.))
+    }
+
+    fn spoken_field(&self) -> Select<LanguageItems<Option<Language>>> {
+        Select::new(&self.spoken_select)
+            .search_placeholder("Search")
+            .accessibility_label("Spoken language")
+            .menu_width(px(220.))
+    }
+
+    fn target_field(&self) -> Select<LanguageItems<Language>> {
+        Select::new(&self.target_select)
+            .search_placeholder("Search")
+            .accessibility_label("Translate to")
+            .menu_width(px(220.))
+    }
+
+    /// From which language to which, as one thought.
+    fn render_languages(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .min_w_0()
+            .items_end()
+            .gap_2()
+            .child(field("Spoken", self.spoken_field(), cx).flex_1())
+            .child(
+                h_flex().h(px(32.)).flex_shrink_0().child(
+                    Icon::new(IconName::ArrowRight)
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            )
+            .child(field("Translate to", self.target_field(), cx).flex_1())
+    }
+
+    /// Everything that is needed to begin, in the order it is thought of.
+    fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let purpose = self.purpose();
+        let wording = guide::wording(purpose);
+        let is_ready = self.source.is_some();
+        let this = cx.entity();
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+
+        let has_microphone = self.microphone().is_some();
+        let microphone = start_row(IconName::Mic, "Include my voice", cx).child(start_choice(
+            self.microphone_field().appearance(false),
+            px(276.),
+        ));
+        let languages = start_row(IconName::Languages, "Translate", cx).child(
+            h_flex()
+                .gap_1()
+                .child(start_choice(
+                    self.spoken_field().appearance(false),
+                    px(136.),
+                ))
+                .child(Icon::new(IconName::ArrowRight).xsmall().text_color(muted))
+                .child(start_choice(
+                    self.target_field().appearance(false),
+                    px(120.),
+                )),
+        );
+        let start = Button::new("start")
+            .large()
+            .w_full()
+            .h(px(42.))
+            .map(|this| {
+                if is_ready {
+                    this.primary()
+                } else {
+                    this.secondary()
+                }
             })
+            .label(if is_ready {
+                "Start listening"
+            } else {
+                wording.not_ready
+            })
+            .disabled(!is_ready)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.start();
+                cx.notify();
+            }));
+        let card = v_flex()
+            .w_full()
+            // The list of sources gives way first, so that the button stays in view.
+            .min_h_0()
+            .border_1()
+            .border_color(border)
+            .rounded_xl()
+            .shadow_md()
+            .bg(raised(cx))
+            .overflow_hidden()
+            .child(self.render_sources(purpose, wording.nothing_yet, cx))
+            .when(purpose == Purpose::Call, |this| this.child(microphone))
+            .child(languages)
+            .child(div().flex_shrink_0().p_3().child(start));
+
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(500.))
+                    .max_h_full()
+                    .items_center()
+                    .gap_6()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("What do you want to follow?"),
+                    )
+                    .child(div().flex_shrink_0().child(guide::purposes(
+                        purpose,
+                        cx,
+                        move |purpose, window, cx| {
+                            this.update(cx, |this, cx| {
+                                this.select_purpose(purpose, window, cx);
+                            });
+                        },
+                    )))
+                    .child(card)
+                    // Only of interest once it matters, but without moving the rest.
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(20.))
+                            .text_sm()
+                            .text_color(muted)
+                            .when(purpose == Purpose::Call && has_microphone, |this| {
+                                this.child(
+                                    "Wear headphones, so that your microphone does not hear the others.",
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn render_sources(
+        &self,
+        purpose: Purpose,
+        nothing_yet: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let selected = self.source.as_ref();
+        let of_kind = |kind: SourceKind| {
+            self.sources
+                .iter()
+                .filter(move |source| source.kind == kind)
+        };
+        let row = |source: &AudioSource, cx: &mut Context<Self>| {
+            let id = source.id;
+            source_row(source, selected.is_some_and(|source| source.id == id), cx).on_click(
+                cx.listener(move |this, _, window, cx| this.choose_source(id, window, cx)),
+            )
+        };
+        let mut list = v_flex().p_2().gap_0p5();
+        let (main, devices) = match guide::source_kinds(purpose) {
+            [main, rest @ ..] => (*main, rest.first().copied()),
+            [] => return div().into_any_element(),
+        };
+        if of_kind(main).next().is_none() {
+            list = list.child(
+                v_flex()
+                    .h(px(120.))
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::AudioLines).large())
+                    .child(nothing_yet),
+            );
+        }
+        for source in of_kind(main) {
+            list = list.child(row(source, cx));
+        }
+        if let Some(kind) = devices.filter(|kind| of_kind(*kind).next().is_some()) {
+            let is_open = self.shows_devices || selected.is_some_and(|source| source.kind == kind);
+            list = list.child(
+                h_flex()
+                    .id("devices")
+                    .role(Role::Button)
+                    .aria_label("Everything playing on a device")
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(muted)
+                    .hover(|style| style.bg(cx.theme().muted))
+                    .child(
+                        Icon::new(if is_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .small(),
+                    )
+                    .child("Everything playing on a device")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shows_devices = !this.shows_devices;
+                        cx.notify();
+                    })),
+            );
+            if is_open {
+                for source in of_kind(kind) {
+                    list = list.child(row(source, cx));
+                }
+            }
+        }
+        div()
+            .id("sources")
+            .min_h_0()
+            .max_h(px(284.))
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Shown until someone says something.
+    fn render_waiting(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .child(Spinner::new().color(cx.theme().muted_foreground))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(match self.listening {
+                        Listening::Active if self.loading().is_none() => {
+                            "Waiting for someone to speak".to_owned()
+                        }
+                        _ => self.status(),
+                    }),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.loading().is_some() {
+                        "What is said in the meantime is not lost."
+                    } else {
+                        "Sentences appear here as soon as someone speaks."
+                    }),
+            )
     }
 
     fn render_problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1185,7 +1630,13 @@ impl Workspace {
                 .py_2()
                 .bg(cx.theme().danger.opacity(0.12))
                 .text_sm()
-                .child(div().min_w_0().child(problem))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .small()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().danger),
+                )
+                .child(div().flex_1().min_w_0().child(problem))
                 .child(
                     Button::new("dismiss")
                         .ghost()
@@ -1201,8 +1652,12 @@ impl Workspace {
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.shown().is_empty() {
-            return self.render_placeholder(cx).into_any_element();
+        if self.shown().is_empty() && self.opened.is_none() {
+            return if self.listening == Listening::Stopped {
+                self.render_start(cx).into_any_element()
+            } else {
+                self.render_waiting(cx).into_any_element()
+            };
         }
         let is_scrolled_up = self.opened.is_none() && !self.rows.is_following_tail();
         div()
@@ -1239,26 +1694,6 @@ impl Workspace {
                 )
             })
             .into_any_element()
-    }
-
-    fn render_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let purpose = self.settings.purpose.unwrap_or_default();
-        let progress = guide::Progress {
-            source: self.source.as_ref().map(|source| source.name.clone()),
-            has_microphone: self.microphone().is_some(),
-            is_listening: self.listening != Listening::Stopped,
-        };
-        let this = cx.entity();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .p_4()
-            .child(guide::purposes(purpose, cx, move |purpose, cx| {
-                this.update(cx, |this, cx| this.select_purpose(purpose, cx));
-            }))
-            .child(guide::checklist(purpose, &progress, cx))
     }
 
     fn render_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1329,17 +1764,27 @@ impl Workspace {
                 .into_any_element();
         }
         let name = self.shown().speaker_name(speaker);
-        let label = div()
+        let group = SharedString::from(format!("speaker-{row}"));
+        let label = h_flex()
+            .group(group.clone())
+            .gap_1()
             .text_sm()
-            .truncate()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(speaker_color(speaker, cx.theme().is_dark()))
-            .child(name);
+            .child(div().min_w_0().truncate().child(name))
+            .when(speaker.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .invisible()
+                        .group_hover(group, |style| style.visible())
+                        .child(Icon::new(IconName::Pencil).xsmall()),
+                )
+            });
         match speaker {
             Some(speaker) => label
                 .id(("speaker", row))
                 .cursor_pointer()
-                .hover(|style| style.underline())
                 .tooltip(|window, cx| {
                     Tooltip::new("Rename. Two speakers with the same name become one.")
                         .build(window, cx)
@@ -1352,114 +1797,28 @@ impl Workspace {
         }
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_entries = !self.shown().entries().is_empty();
-        let is_busy = self.loading().is_some();
-        let speakers = self.shown().speaker_count();
+    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let is_busy = self.loading().is_some() || self.listening == Listening::Connecting;
+        let color = match self.listening {
+            Listening::Active => theme.success,
+            Listening::Waiting => theme.warning,
+            Listening::Stopped | Listening::Connecting => theme.muted_foreground,
+        };
         h_flex()
-            .justify_between()
-            .gap_3()
-            .px_4()
-            .py_1()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        Button::new("history")
-                            .ghost()
-                            .small()
-                            .icon(IconName::PanelLeft)
-                            .label("History")
-                            .tooltip("Show saved conversations")
-                            .toggled(self.shows_history)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
-                    )
-                    .child(
-                        Button::new("captions")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Captions)
-                            .label("Captions")
-                            .tooltip("Show captions above all other windows")
-                            .toggled(self.captions.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.captions.is_some() {
-                                    this.close_captions(cx);
-                                } else {
-                                    this.open_captions(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings)
-                            .label("Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx);
-                            })),
-                    )
-                    .when(is_busy, |this| this.child(Spinner::new().xsmall()))
-                    .when(!is_busy && self.listening == Listening::Active, |this| {
-                        this.child(div().size_2().rounded_full().bg(cx.theme().success))
-                    })
-                    .child(div().truncate().child(self.status())),
-            )
-            .child(
-                h_flex()
+            .min_w_0()
+            .gap_2()
+            .child(if is_busy {
+                Spinner::new().xsmall().into_any_element()
+            } else {
+                div()
+                    .size_2()
                     .flex_shrink_0()
-                    .gap_1()
-                    .when(speakers > 0, |this| {
-                        let noun = if speakers == 1 { "speaker" } else { "speakers" };
-                        this.child(div().px_2().child(format!("{speakers} {noun}")))
-                    })
-                    .child(
-                        Button::new("copy")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .label("Copy")
-                            .tooltip("Copy the whole transcript")
-                            .disabled(!has_entries)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let text = this.shown().to_plain_text();
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            })),
-                    )
-                    .child(
-                        Button::new("export")
-                            .ghost()
-                            .small()
-                            .icon(IconName::FileDown)
-                            .label("Export")
-                            .tooltip("Store the transcript as a text file")
-                            .disabled(!has_entries)
-                            .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-                    )
-                    .child(
-                        Button::new("new")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("New")
-                            .tooltip(if self.settings.saves_conversations {
-                                "Start a new conversation. This one stays in the history."
-                            } else {
-                                "Start a new conversation. This one is not saved."
-                            })
-                            .disabled(self.transcript.is_empty() || self.opened.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_over(cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
+                    .rounded_full()
+                    .bg(color)
+                    .into_any_element()
+            })
+            .child(div().truncate().child(self.status()))
     }
 
     /// What is still being loaded, unless that failed.
@@ -1481,7 +1840,7 @@ impl Workspace {
             return loading.into();
         }
         match self.listening {
-            Listening::Stopped => "Not listening".into(),
+            Listening::Stopped => "Stopped".into(),
             Listening::Connecting => format!("Connecting to {source}"),
             Listening::Active => format!("Listening to {source}"),
             Listening::Waiting => format!("Waiting for {source} to play sound again"),
@@ -1494,46 +1853,113 @@ impl Render for Workspace {
         if let Some((page, _)) = &self.settings_page {
             return page.clone().into_any_element();
         }
+        let is_live = self.opened.is_none()
+            && (self.listening != Listening::Stopped || !self.transcript.is_empty());
+        let content = v_flex()
+            .size_full()
+            .min_w_0()
+            .when(is_live, |this| this.child(self.render_toolbar(cx)))
+            .when(is_live || self.opened.is_some(), |this| {
+                this.child(self.render_header(cx))
+            })
+            .child(div().flex_1().min_h_0().child(self.render_transcript(cx)));
+
+        let body = if self.settings.shows_history {
+            let this = cx.weak_entity();
+            h_resizable("split")
+                .child(
+                    resizable_panel()
+                        .size(px(self.settings.history_width))
+                        .size_range(px(200.)..px(480.))
+                        .child(self.history.clone()),
+                )
+                .child(resizable_panel().child(content))
+                .on_resize(move |panels, _, cx| {
+                    let Some(width) = panels.read(cx).sizes().first().copied() else {
+                        return;
+                    };
+                    // Fails only if the window is closing.
+                    let _ = this.update(cx, |this, cx| {
+                        let width = f32::from(width);
+                        this.change_settings(|settings| settings.history_width = width, cx);
+                    });
+                })
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
         v_flex()
             .size_full()
-            .child(self.render_toolbar(cx))
             .children(self.render_update(cx))
             .children(self.render_problem(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .when(self.shows_history, |this| this.child(self.history.clone()))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .children(self.render_opened(cx))
-                            .child(div().flex_1().min_h_0().child(self.render_transcript(cx))),
-                    ),
-            )
-            .child(self.render_status(cx))
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 }
 
-/// Places a label beside a text, with a line in the speaker's color in between.
-fn row_layout(
-    label: Option<impl IntoElement>,
-    color: Hsla,
-    text: impl IntoElement,
-) -> gpui_kit::Div {
+/// Holds the control of a [`start_row`].
+fn start_choice(select: impl IntoElement, width: Pixels) -> Div {
+    div().w(width).flex_shrink_0().child(select)
+}
+
+/// A choice on the start screen that most people leave as it is.
+fn start_row(icon: IconName, label: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
     h_flex()
-        // Without a definite width, long sentences would not wrap.
-        .w_full()
-        .items_stretch()
+        .flex_shrink_0()
+        .justify_between()
         .gap_3()
-        .px_4()
-        .pb_1()
-        .child(div().w(px(132.)).flex_shrink_0().children(label))
-        .child(div().w(px(2.)).flex_shrink_0().rounded_full().bg(color))
-        .child(div().flex_1().min_w_0().child(text))
+        .h(px(48.))
+        .pl_4()
+        .pr_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .text_sm()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(div().truncate().child(label)),
+        )
+}
+
+/// A control with its name above.
+fn field(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+    v_flex()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_xs()
+                .truncate()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(control)
+}
+
+/// Places a label beside a text, with a line in the speaker's color in between.
+fn row_layout(label: Option<impl IntoElement>, color: Hsla, text: impl IntoElement) -> Div {
+    // Without a definite width, long sentences would not wrap.
+    h_flex().w_full().child(
+        h_flex()
+            .w_full()
+            .max_w(READING_WIDTH)
+            .items_stretch()
+            .gap_3()
+            .px_4()
+            .pb_1()
+            .child(div().w(px(132.)).flex_shrink_0().children(label))
+            .child(div().w(px(2.)).flex_shrink_0().rounded_full().bg(color))
+            .child(div().flex_1().min_w_0().child(text)),
+    )
 }
 
 fn render_draft(draft: &Draft, cx: &App) -> impl IntoElement + use<> {
@@ -1559,7 +1985,12 @@ fn render_alternative(row: usize, text: &str, cx: &App) -> impl IntoElement + us
         .id(("alternative", row))
         .gap_1()
         .text_sm()
-        .text_color(cx.theme().warning)
+        .text_color(if cx.theme().is_dark() {
+            cx.theme().warning
+        } else {
+            // The usual yellow cannot be read on white.
+            hsla(0.09, 0.95, 0.3, 1.)
+        })
         .items_start()
         .child(
             Icon::new(IconName::CircleQuestionMark)
@@ -1601,7 +2032,7 @@ pub fn speaker_color(speaker: Option<Speaker>, is_dark: bool) -> Hsla {
         Some(Speaker::User) => hsla(0., 0., if is_dark { 0.98 } else { 0.04 }, 1.),
         Some(Speaker::Other(index)) => {
             let hue = (FIRST_HUE + index as f32 * GOLDEN_RATIO).fract();
-            let lightness = if is_dark { 0.7 } else { 0.4 };
+            let lightness = if is_dark { 0.7 } else { 0.32 };
             hsla(hue, 0.65, lightness, 1.)
         }
         None => hsla(0., 0., if is_dark { 0.63 } else { 0.45 }, 1.),
@@ -1639,6 +2070,8 @@ mod tests {
             spoken: None,
             microphone: None,
             purpose: None,
+            shows_history: false,
+            history_width: 280.,
             saves_conversations: true,
             checks_for_updates: false,
             shows_in_menu: false,
@@ -1746,7 +2179,7 @@ mod tests {
                         alternative: None
                     }
                 );
-                this.start_over(cx);
+                this.start_over(window, cx);
                 assert_eq!(this.rows.item_count(), 0);
                 assert!(this.forget_speakers);
             })
@@ -1785,7 +2218,7 @@ mod tests {
 
         window
             .update(cx, |this, window, cx| {
-                this.start_over(cx);
+                this.start_over(window, cx);
                 this.on_speech_event(sentence("Second.", "en", 0), window, cx);
                 this.open(Some(saved[0].id.clone()));
                 assert_eq!(this.shown().entries()[0].text, "First.");
@@ -1832,7 +2265,7 @@ mod tests {
             .update(cx, |this, window, cx| {
                 this.started = Some(Start::now());
                 this.on_speech_event(sentence("Secret.", "en", 0), window, cx);
-                this.start_over(cx);
+                this.start_over(window, cx);
             })
             .unwrap();
         cx.executor().advance_clock(SAVE_DELAY * 2);
@@ -1872,6 +2305,40 @@ mod tests {
                 this.reject_model(|models| *models = last, "too large", cx);
                 assert_eq!(this.settings.models, last);
                 assert!(this.problem.is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_start_screen_only_keeps_what_it_shows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (sessions, _session_queue) = async_channel::unbounded();
+        let (requests, _request_queue) = mpsc::channel();
+        let window = cx.add_window(|window, cx| {
+            Workspace::build(
+                sessions,
+                requests,
+                settings(),
+                models(),
+                library(),
+                window,
+                cx,
+            )
+        });
+        window
+            .update(cx, |this, window, cx| {
+                // With several apps, the user has to decide.
+                this.update_sources(sources(), window, cx);
+                assert_eq!(this.source, None);
+                let mut one_app = sources();
+                one_app.remove(1);
+                this.update_sources(one_app, window, cx);
+                assert_eq!(this.source.as_ref().unwrap().name, "Firefox");
+
+                // An app that is not listed anymore must not be started by accident.
+                this.settings.purpose = Some(Purpose::Room);
+                this.drop_unlisted_source();
+                assert_eq!(this.source, None);
             })
             .unwrap();
     }
@@ -1959,6 +2426,16 @@ mod tests {
                     .unwrap();
             };
             capture(&mut cx, "empty");
+            update(&mut cx, window, |this, window, cx| {
+                this.on_audio_event(AudioEvent::SourcesChanged(sources()), window, cx);
+                this.choose_source(SourceId::new(1), window, cx);
+            });
+            capture(&mut cx, "start");
+            update(&mut cx, window, |this, _, _| {
+                (this.speech_ready, this.translation_ready) = (true, true);
+                this.listening = Listening::Active;
+            });
+            capture(&mut cx, "waiting");
             update(&mut cx, window, converse);
             capture(&mut cx, "conversation");
             capture_captions(&mut cx, window, &format!("{directory}/{name}-captions.png"));
@@ -1968,7 +2445,8 @@ mod tests {
             cx.run_until_parked();
             capture(&mut cx, "history");
             update(&mut cx, window, |this, window, cx| {
-                this.toggle_history(cx);
+                this.toggle_history(window, cx);
+                this.go_back(window, cx);
                 this.open_settings(window, cx);
             });
             capture(&mut cx, "settings");
@@ -2068,19 +2546,23 @@ mod tests {
         .unwrap();
     }
 
-    fn converse(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    fn sources() -> Vec<AudioSource> {
         let source = |id, kind, name: &str, detail: Option<&str>| AudioSource {
             id: SourceId::new(id),
             kind,
             name: name.into(),
             detail: detail.map(str::to_owned),
         };
-        let sources = vec![
+        vec![
             source(1, SourceKind::Application, "Firefox", Some("Team meeting")),
             source(2, SourceKind::Application, "Discord", None),
             source(3, SourceKind::Microphone, "Desk microphone", None),
             source(4, SourceKind::Output, "Headphones", None),
-        ];
+        ]
+    }
+
+    fn converse(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        let sources = sources();
         this.source = sources.first().cloned();
         this.settings.microphone = Some("Desk microphone".into());
         this.on_audio_event(AudioEvent::SourcesChanged(sources), window, cx);
@@ -2170,7 +2652,7 @@ mod tests {
     }
 
     /// Fills the history and opens a conversation from it.
-    fn browse(this: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
+    fn browse(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         let english = language("en");
         let mut first = None;
         for (hours, source, text) in [
@@ -2199,7 +2681,7 @@ mod tests {
             this.library.save(&id, &conversation).unwrap();
             first.get_or_insert(id);
         }
-        this.toggle_history(cx);
+        this.toggle_history(window, cx);
         this.history
             .update(cx, |history, cx| history.open(first, cx));
     }
