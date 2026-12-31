@@ -3,9 +3,9 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{SearchableVec, SelectGroup, SelectItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, SharedString, Window, div};
+use gpui_kit::{AnyElement, App, Div, FontWeight, Role, SharedString, Stateful, Window, div, px};
 
 use crate::audio::{AudioSource, SourceId, SourceKind};
 use crate::language::Language;
@@ -14,28 +14,144 @@ pub type SourceItems = SearchableVec<SelectGroup<SourceItem>>;
 pub type MicrophoneItems = SearchableVec<MicrophoneItem>;
 pub type LanguageItems<T> = SearchableVec<LanguageItem<T>>;
 
-/// Buttons for choosing one of a few options.
+/// A control for choosing one of a few options, all of which can be seen at once.
 pub fn choices<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
     selected: T,
+    cx: &App,
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    h_flex().gap_1().children(
-        options
-            .into_iter()
-            .enumerate()
-            .map(|(index, (value, label))| {
-                let on_select = on_select.clone();
-                let button = Button::new((id, index)).small().label(label);
-                let button = if value == selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                };
-                button.on_click(move |_, window, cx| on_select(value, window, cx))
-            }),
-    )
+    let theme = cx.theme();
+    h_flex()
+        .p_0p5()
+        .gap_0p5()
+        // One area shows that the options belong together and exclude each other.
+        .bg(theme.muted)
+        .rounded(theme.radius)
+        .children(
+            options
+                .into_iter()
+                .enumerate()
+                .map(|(index, (value, label))| {
+                    let on_select = on_select.clone();
+                    let button = Button::new((id, index)).small().label(label);
+                    let button = if value == selected {
+                        button.outline()
+                    } else {
+                        button.ghost()
+                    };
+                    button.on_click(move |_, window, cx| on_select(value, window, cx))
+                }),
+        )
+}
+
+/// An option that needs more room than a word, such as an explanation.
+pub fn option_card(
+    title: impl Into<SharedString>,
+    icon: Option<IconName>,
+    summary: Option<SharedString>,
+    is_selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let title = title.into();
+    v_flex()
+        .id(title.clone())
+        .role(Role::RadioButton)
+        .aria_label(title.clone())
+        .w_full()
+        .gap_1()
+        .p_3()
+        .border_1()
+        .rounded(theme.radius)
+        .cursor_pointer()
+        .border_color(if is_selected {
+            theme.foreground
+        } else {
+            theme.border
+        })
+        .when(is_selected, |this| this.bg(theme.accent))
+        .when(!is_selected, |this| {
+            this.hover(|style| style.bg(theme.muted))
+        })
+        .child(
+            h_flex()
+                .gap_2()
+                .children(icon.map(|icon| Icon::new(icon).small().flex_shrink_0()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                ),
+        )
+        .children(summary.map(|summary| {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(summary)
+        }))
+}
+
+/// An audio source in a list that is always open.
+pub fn source_row(source: &AudioSource, is_selected: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(SharedString::from(format!("source-{}", source.id)))
+        .role(Role::RadioButton)
+        .aria_label(source.name.clone())
+        .flex_shrink_0()
+        .h(px(52.))
+        .px_2()
+        .gap_3()
+        .rounded_lg()
+        .cursor_pointer()
+        .map(|this| {
+            if is_selected {
+                this.bg(theme.accent)
+            } else {
+                this.hover(|style| style.bg(theme.muted))
+            }
+        })
+        .child(
+            h_flex()
+                .size(px(36.))
+                .flex_shrink_0()
+                .justify_center()
+                .rounded_md()
+                .map(|this| {
+                    if is_selected {
+                        this.bg(theme.primary).text_color(theme.primary_foreground)
+                    } else {
+                        this.bg(theme.muted).text_color(theme.muted_foreground)
+                    }
+                })
+                .child(Icon::new(kind_icon(source.kind)).small()),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(source.name.clone()),
+                )
+                .children(source.detail.clone().map(|detail| {
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(detail)
+                })),
+        )
+        .when(is_selected, |this| {
+            this.child(Icon::new(IconName::Check).small().flex_shrink_0().mr_1())
+        })
 }
 
 /// An audio source to listen to.

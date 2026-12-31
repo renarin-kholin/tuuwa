@@ -26,7 +26,8 @@ use crate::settings::{CaptionPlace, TextSize};
 use crate::speech::Speaker;
 
 const MAX_SIZE: Size<Pixels> = size(px(960.), px(240.));
-const BUTTON: Pixels = px(28.);
+/// Large enough to hit without aiming, as the text around it lets clicks through.
+const BUTTON: Pixels = px(34.);
 const BUTTONS: usize = 3;
 /// How often to check whether captions are outdated.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);

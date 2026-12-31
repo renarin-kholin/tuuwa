@@ -94,16 +94,16 @@ native libraries and takes a few minutes.
 
 ## Use
 
-1. On the first start, choose your language and what you want to follow, and let Tuuwa
-   download its models.
-2. Under **Listen to**, choose an app or device. Apps are listed while they play sound.
-3. For calls, choose your microphone under **Your voice**. Use headphones, so that it
-   does not pick up the others. Tuuwa ignores most of such an echo, but not all of it.
-4. Press **Start**.
+1. On the first start, choose your language and the models, and let Tuuwa download them.
+2. Say what you want to follow: a call, a video, or people nearby.
+3. Choose the app or microphone. Apps are listed while they play sound.
+4. For calls, add your microphone. Wear headphones, so that it does not pick up the
+   others. Tuuwa ignores most of such an echo, but not all of it.
+5. Press **Start listening**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-guide.png">
-  <img src="docs/images/light-guide.png" alt="The guide for new users, with steps for calls, videos and people in the same room">
+  <img src="docs/images/light-guide.png" alt="The start screen, with a choice of what to follow, the apps playing sound, a microphone and the languages">
 </picture>
 
 If only one language is spoken, choosing it under **Spoken** makes recognition faster
@@ -115,7 +115,8 @@ close them.
 
 ![Floating captions with the names of the speakers](docs/images/captions.png)
 
-**History** lists earlier conversations. They are stored in
+The button at the top left lists earlier conversations. Drag its edge to change its
+width. Conversations are stored in
 `~/.local/share/tuuwa/conversations`, in files that only you can read. **New** starts a
 new conversation and keeps the last one.
 
@@ -123,6 +124,15 @@ new conversation and keeps the last one.
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-history.png">
   <img src="docs/images/light-history.png" alt="The list of saved conversations next to one of them">
 </picture>
+
+| Shortcut                                          | Action                       |
+| ------------------------------------------------- | ---------------------------- |
+| <kbd>Ctrl</kbd> <kbd>B</kbd>                      | Show earlier conversations   |
+| <kbd>Ctrl</kbd> <kbd>F</kbd>                      | Search them                  |
+| <kbd>Ctrl</kbd> <kbd>N</kbd>                      | Start a new conversation     |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd>     | Show or hide captions        |
+| <kbd>Ctrl</kbd> <kbd>,</kbd>                      | Open the settings            |
+| <kbd>Esc</kbd>                                    | Go back                      |
 
 **Settings** has the choice of [models](#models), the appearance, text sizes and more.
 

@@ -9,7 +9,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, FontWeight, Subscription, Win
 use tracing::error;
 
 use super::download::{Download, DownloadEvent, format_size};
-use super::pickers::{LanguageItems, choices, target_languages};
+use super::pickers::{LanguageItems, option_card, target_languages};
 use super::{guide, large_emblem};
 use crate::language::Language;
 use crate::models::{ModelChoice, ModelStore, TranslationModel};
@@ -115,39 +115,36 @@ impl Setup {
     }
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
         let options = [
-            ("Best quality", ModelChoice::default()),
-            ("Light", self.light_models()),
-        ]
-        .map(|(name, choice)| {
-            let size = format_size(self.models.missing_size(choice));
-            (choice, format!("{name} ({size})"))
-        });
-        v_flex()
-            .items_center()
+            (
+                "Best quality",
+                "Recommended. Needs a graphics card with 8 GB of memory.",
+                ModelChoice::default(),
+            ),
+            (
+                "Light",
+                "For smaller graphics cards. Translates a little less accurately.",
+                self.light_models(),
+            ),
+        ];
+        h_flex()
+            .w_full()
+            .items_stretch()
             .gap_2()
-            .child(choices(
-                "models",
-                options,
-                self.settings.models,
-                move |choice, _, cx| {
-                    this.update(cx, |this, cx| {
-                        this.settings.models = choice;
-                        this.has_started = true;
-                        cx.notify();
-                    });
-                },
-            ))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Choose the light models if your graphics card has less than 8 GB of \
-                         memory. You can change this later in the settings.",
-                    ),
-            )
+            .children(options.map(|(name, summary, choice)| {
+                let size = format_size(self.models.missing_size(choice));
+                let is_selected = self.settings.models == choice;
+                let summary = Some(format!("{summary} Downloads {size}.").into());
+                div().flex_1().min_w_0().child(
+                    option_card(name, None, summary, is_selected, cx)
+                        .h_full()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.models = choice;
+                            this.has_started = true;
+                            cx.notify();
+                        })),
+                )
+            }))
     }
 }
 
@@ -192,11 +189,11 @@ impl Render for Setup {
 
 impl Setup {
     fn render_questions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let purpose = self.settings.purpose.unwrap_or_default();
-        let this = cx.entity();
+        let question = |text: &'static str| div().font_weight(FontWeight::MEDIUM).child(text);
         v_flex()
-            .items_center()
-            .gap_5()
+            .w(px(520.))
+            .max_w_full()
+            .gap_6()
             .child(heading(
                 "Understand every conversation",
                 "Tuuwa writes down what is said, tells you who said it, and translates it \
@@ -204,36 +201,30 @@ impl Setup {
                 cx,
             ))
             .child(
-                h_flex()
-                    .gap_3()
-                    .child("Which language do you want to read?")
+                v_flex()
+                    .gap_2()
+                    .child(question("Which language do you want to read?"))
                     .child(
-                        div().w(px(200.)).child(
-                            Select::new(&self.target_select)
-                                .search_placeholder("Search")
-                                .accessibility_label("Your language"),
-                        ),
+                        Select::new(&self.target_select)
+                            .search_placeholder("Search")
+                            .accessibility_label("Your language"),
                     ),
             )
             .child(
                 v_flex()
-                    .items_center()
-                    .gap_3()
-                    .child("What do you want to follow?")
-                    .child(guide::purposes(purpose, cx, move |purpose, cx| {
-                        this.update(cx, |this, cx| {
-                            this.settings.purpose = Some(purpose);
-                            this.has_started = true;
-                            this.save_settings();
-                            cx.notify();
-                        });
-                    })),
+                    .gap_2()
+                    .child(question("Which models fit your computer?"))
+                    .child(self.render_models(cx))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("You can change both at any time."),
+                    ),
             )
-            .child(self.render_models(cx))
     }
 
     fn render_tips(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let purpose = self.settings.purpose.unwrap_or_default();
         v_flex()
             .items_center()
             .gap_4()
@@ -246,7 +237,7 @@ impl Setup {
                 v_flex()
                     .w(px(480.))
                     .gap_2()
-                    .children(guide::tips(purpose).map(|tip| {
+                    .children(guide::TIPS.map(|tip| {
                         h_flex()
                             .items_start()
                             .gap_2()
@@ -261,12 +252,13 @@ impl Setup {
         let start = |label: String| {
             Button::new("download")
                 .primary()
+                .large()
                 .icon(IconName::Download)
                 .label(label)
                 .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
         };
         match &self.state {
-            State::Idle => start(format!("Download ({size})")).into_any_element(),
+            State::Idle => start(format!("Download {size} and continue")).into_any_element(),
             State::Downloading(download, _) => {
                 div().w(px(480.)).child(download.clone()).into_any_element()
             }

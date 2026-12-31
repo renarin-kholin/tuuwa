@@ -10,11 +10,17 @@ mod settings;
 mod setup;
 mod workspace;
 
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, TitleBar, h_flex, v_flex};
+use std::ops::DerefMut as _;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, Global, Pixels, Size, Subscription, Window, WindowBounds, WindowOptions,
-    div, px, size, svg,
+    Action, App, Context, Entity, Global, Hsla, KeyBinding, Pixels, Size, Subscription, Window,
+    WindowBounds, WindowOptions, actions, div, px, size, svg,
 };
 
 use tracing::warn;
@@ -28,10 +34,35 @@ use crate::settings::{Appearance, Settings, TextSize};
 
 const APP_ID: &str = "tuuwa";
 
+actions!(
+    tuuwa,
+    [
+        ToggleHistory,
+        SearchHistory,
+        ToggleCaptions,
+        OpenSettings,
+        NewConversation,
+        GoBack,
+    ]
+);
+
+/// The same shortcuts that other applications use for these.
+fn key_bindings() -> [KeyBinding; 6] {
+    [
+        KeyBinding::new("ctrl-b", ToggleHistory, None),
+        KeyBinding::new("ctrl-f", SearchHistory, None),
+        KeyBinding::new("ctrl-shift-c", ToggleCaptions, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-n", NewConversation, None),
+        KeyBinding::new("escape", GoBack, None),
+    ]
+}
+
 /// Runs the application until its window is closed.
 pub fn run(models: ModelStore) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        cx.bind_keys(key_bindings());
         gpui_kit::open_window(window_options(cx), cx, |window, cx| {
             // Captions may still be open, but are of no use on their own.
             let main_window = window.window_handle().window_id();
@@ -50,7 +81,7 @@ pub fn run(models: ModelStore) {
 
 /// Large enough to read along comfortably, but leaving room for other windows.
 const WINDOW_SIZE: Size<Pixels> = size(px(1040.), px(720.));
-const MIN_WINDOW_SIZE: Size<Pixels> = size(px(840.), px(480.));
+const MIN_WINDOW_SIZE: Size<Pixels> = size(px(840.), px(560.));
 
 fn window_options(cx: &App) -> WindowOptions {
     let screen = cx.primary_display().map(|display| display.bounds().size);
@@ -134,8 +165,18 @@ impl Tuuwa {
             update_theme(window, cx);
         })];
 
+        Self::handle_action(Workspace::toggle_history, ToggleHistory, window, cx);
+        Self::handle_action(Workspace::search_history, SearchHistory, window, cx);
+        Self::handle_action(Workspace::toggle_captions, ToggleCaptions, window, cx);
+        Self::handle_action(Workspace::open_settings, OpenSettings, window, cx);
+        Self::handle_action(Workspace::start_over, NewConversation, window, cx);
+        Self::handle_action(Workspace::go_back, GoBack, window, cx);
+
         let screen = if models.is_complete(settings.models) {
-            Screen::Workspace(cx.new(|cx| Workspace::new(models, window, cx)))
+            let workspace = cx.new(|cx| Workspace::new(models, window, cx));
+            // The title bar shows which parts of it are open.
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            Screen::Workspace(workspace)
         } else {
             let setup = cx.new(|cx| Setup::new(models.clone(), settings, window, cx));
             subscriptions.push(cx.subscribe_in(
@@ -144,6 +185,7 @@ impl Tuuwa {
                 move |this, _, ModelsReady, window, cx| {
                     let models = models.clone();
                     let workspace = cx.new(|cx| Workspace::new(models, window, cx));
+                    cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                     this.screen = Screen::Workspace(workspace);
                     cx.notify();
                 },
@@ -165,12 +207,93 @@ impl Tuuwa {
             _subscriptions: Vec::new(),
         }
     }
+}
+
+impl Tuuwa {
+    /// Has the workspace handle an action, whatever has the focus.
+    fn handle_action<A: Action>(
+        handler: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+        _: A,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (this, window) = (cx.weak_entity(), window.window_handle());
+        cx.deref_mut().on_action(move |_: &A, cx| {
+            let this = this.clone();
+            // The window is still busy with the key that caused this.
+            cx.defer(move |cx| {
+                // Fails only if the window is closing.
+                let _ = window.update(cx, |_, window, cx| {
+                    let workspace = this.upgrade().and_then(|this| this.read(cx).workspace());
+                    if let Some(workspace) = workspace {
+                        workspace.update(cx, |workspace, cx| handler(workspace, window, cx));
+                    }
+                });
+            });
+        });
+    }
 
     fn workspace(&self) -> Option<Entity<Workspace>> {
         match &self.screen {
             Screen::Workspace(workspace) => Some(workspace.clone()),
             Screen::Setup(_) => None,
         }
+    }
+
+    /// What concerns the window as a whole, where people look for it.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workspace) = self.workspace() else {
+            return TitleBar::new().child(brand(cx));
+        };
+        let (shows_history, shows_captions, shows_settings) = workspace.read(cx).open_parts();
+        let button = |id: &'static str, icon| Button::new(id).ghost().small().icon(icon);
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .pr_2()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .when(!shows_settings, |this| {
+                            this.child(
+                                button("history", IconName::PanelLeft)
+                                    .tooltip_with_action("Conversations", &ToggleHistory, None)
+                                    .toggled(shows_history)
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(ToggleHistory), cx);
+                                    }),
+                            )
+                        })
+                        .child(brand(cx)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            button("captions", IconName::Captions)
+                                .label("Captions")
+                                .tooltip_with_action(
+                                    "Show captions above all other windows",
+                                    &ToggleCaptions,
+                                    None,
+                                )
+                                .toggled(shows_captions)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ToggleCaptions), cx);
+                                }),
+                        )
+                        .child(
+                            button("settings", IconName::Settings)
+                                .label("Settings")
+                                .tooltip_with_action("Settings", &OpenSettings, None)
+                                .toggled(shows_settings)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenSettings), cx);
+                                }),
+                        ),
+                ),
+        )
     }
 }
 
@@ -180,11 +303,22 @@ impl Render for Tuuwa {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child(brand(cx)))
+            .child(self.render_title_bar(cx))
             .child(div().flex_1().min_h_0().map(|this| match &self.screen {
                 Screen::Setup(setup) => this.child(setup.clone()),
                 Screen::Workspace(workspace) => this.child(workspace.clone()),
             }))
+    }
+}
+
+/// The background of something that lies above the rest. Shadows cannot be seen on
+/// dark backgrounds, so it is lighter there.
+fn raised(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() {
+        theme.background.blend(theme.foreground.opacity(0.045))
+    } else {
+        theme.background
     }
 }
 
