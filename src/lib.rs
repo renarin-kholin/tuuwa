@@ -5,6 +5,9 @@
 //! [`translation`] translates those. [`ui`] ties them together.
 
 pub mod audio;
+pub mod desktop;
+pub mod fetch;
+pub mod history;
 pub mod language;
 pub mod models;
 pub mod settings;
@@ -12,3 +15,4 @@ pub mod speech;
 pub mod transcript;
 pub mod translation;
 pub mod ui;
+pub mod update;

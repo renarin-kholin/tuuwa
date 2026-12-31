@@ -1,33 +1,26 @@
 //! First run: explaining and downloading the models.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    App, Context, Entity, EventEmitter, FontWeight, Subscription, Task, Window, div, px,
-};
+use gpui_kit::{App, Context, Entity, EventEmitter, FontWeight, Subscription, Window, div, px};
 use tracing::error;
 
-use super::pickers::{LanguageItems, target_languages};
+use super::download::{Download, DownloadEvent, format_size};
+use super::pickers::{LanguageItems, choices, target_languages};
 use super::{guide, large_emblem};
 use crate::language::Language;
-use crate::models::ModelStore;
+use crate::models::{ModelChoice, ModelStore, TranslationModel};
 use crate::settings::Settings;
+use crate::translation;
 
 /// Emitted once all models are in place.
 pub struct ModelsReady;
 
 pub struct Setup {
     models: ModelStore,
-    /// Bytes to download, including what an earlier attempt already received.
-    total: u64,
     state: State,
     settings: Settings,
     /// Whether the user is answering the questions for new users.
@@ -38,21 +31,11 @@ pub struct Setup {
 
 enum State {
     Idle,
-    Downloading(Download),
+    Downloading(
+        Entity<Download>,
+        #[expect(unused, reason = "ends with it")] Subscription,
+    ),
     Failed(String),
-}
-
-struct Download {
-    started: Instant,
-    received: u64,
-    cancelled: Arc<AtomicBool>,
-    _task: Task<()>,
-}
-
-impl Drop for Download {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
 }
 
 impl EventEmitter<ModelsReady> for Setup {}
@@ -71,12 +54,15 @@ impl Setup {
         });
         let subscription = cx.subscribe(&target_select, |this, _, event, _| {
             if let SelectEvent::Confirm(Some(language)) = event {
+                let uses_light_models = this.settings.models == this.light_models();
                 this.settings.target = *language;
+                if uses_light_models {
+                    this.settings.models = this.light_models();
+                }
                 this.save_settings();
             }
         });
         Self {
-            total: models.missing_size(),
             models,
             state: State::Idle,
             settings,
@@ -93,60 +79,75 @@ impl Setup {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        self.total = self.models.missing_size();
         // Remember that the questions were answered, even if with the defaults.
         self.settings.purpose.get_or_insert_default();
         self.has_started = true;
         self.save_settings();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (progress, updates) = async_channel::bounded(1);
-        let download = cx.background_spawn({
-            let models = self.models.clone();
-            let cancelled = Arc::clone(&cancelled);
-            async move {
-                models.download(&cancelled, |received| {
-                    // Skip updates while the interface is busy with the last one.
-                    let _ = progress.try_send(received);
-                })
-            }
-        });
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(received) = updates.recv().await {
-                let update = this.update(cx, |this, cx| {
-                    if let State::Downloading(download) = &mut this.state {
-                        download.received = received;
-                        cx.notify();
-                    }
-                });
-                if update.is_err() {
-                    return;
+
+        let (models, choice) = (self.models.clone(), self.settings.models);
+        let download = cx.new(|cx| Download::start(models, choice, cx));
+        let subscription = cx.subscribe(&download, |this, _, event, cx| {
+            this.state = match event {
+                DownloadEvent::Finished => {
+                    cx.emit(ModelsReady);
+                    State::Idle
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-            }
-            let result = download.await;
-            // Fails only if the window was closed in the meantime.
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => cx.emit(ModelsReady),
-                    Err(error) => this.state = State::Failed(format!("{error:#}")),
-                }
-                cx.notify();
-            });
+                DownloadEvent::Failed(error) => State::Failed(error.clone()),
+                DownloadEvent::Paused => State::Idle,
+            };
+            cx.notify();
         });
-        self.state = State::Downloading(Download {
-            started: Instant::now(),
-            received: 0,
-            cancelled,
-            _task: task,
-        });
+        self.state = State::Downloading(download, subscription);
         cx.notify();
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.state = State::Idle;
-        cx.notify();
+    /// Smaller models that know the user's language.
+    fn light_models(&self) -> ModelChoice {
+        let plamo = TranslationModel::Plamo2b;
+        ModelChoice {
+            translation: if translation::supports(plamo, self.settings.target) {
+                plamo
+            } else {
+                TranslationModel::HyMt2b
+            },
+            ..ModelChoice::default()
+        }
+    }
+
+    fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let options = [
+            ("Best quality", ModelChoice::default()),
+            ("Light", self.light_models()),
+        ]
+        .map(|(name, choice)| {
+            let size = format_size(self.models.missing_size(choice));
+            (choice, format!("{name} ({size})"))
+        });
+        v_flex()
+            .items_center()
+            .gap_2()
+            .child(choices(
+                "models",
+                options,
+                self.settings.models,
+                move |choice, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.settings.models = choice;
+                        this.has_started = true;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Choose the light models if your graphics card has less than 8 GB of \
+                         memory. You can change this later in the settings.",
+                    ),
+            )
     }
 }
 
@@ -162,15 +163,16 @@ impl Setup {
 impl Render for Setup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_new = self.settings.purpose.is_none() || self.has_started;
-        v_flex()
-            .size_full()
+        let content = v_flex()
+            .w_full()
+            .min_h_full()
             .items_center()
             .justify_center()
             .gap_5()
             .p_4()
             .child(large_emblem(cx))
             .child(match (&self.state, is_new) {
-                (State::Downloading(_), _) => self.render_tips(cx).into_any_element(),
+                (State::Downloading(..), _) => self.render_tips(cx).into_any_element(),
                 (_, true) => self.render_questions(cx).into_any_element(),
                 (_, false) => heading(
                     "Tuuwa got better",
@@ -179,7 +181,12 @@ impl Render for Setup {
                 )
                 .into_any_element(),
             })
-            .child(self.render_download(cx))
+            .child(self.render_download(cx));
+        div()
+            .id("setup")
+            .size_full()
+            .overflow_y_scroll()
+            .child(content)
     }
 }
 
@@ -222,6 +229,7 @@ impl Setup {
                         });
                     })),
             )
+            .child(self.render_models(cx))
     }
 
     fn render_tips(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -249,7 +257,7 @@ impl Setup {
     }
 
     fn render_download(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let size = format_size(self.models.missing_size(self.settings.models));
         let start = |label: String| {
             Button::new("download")
                 .primary()
@@ -258,41 +266,9 @@ impl Setup {
                 .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
         };
         match &self.state {
-            State::Idle => {
-                start(format!("Download models ({})", format_size(self.total))).into_any_element()
-            }
-            State::Downloading(download) => {
-                let mut status = format!(
-                    "{} of {}",
-                    format_size(download.received),
-                    format_size(self.total)
-                );
-                if let Some(remaining) =
-                    remaining_time(download.started.elapsed(), download.received, self.total)
-                {
-                    status = format!("{status}, {remaining}");
-                }
-                v_flex()
-                    .w(px(480.))
-                    .gap_2()
-                    .child(
-                        Progress::new("progress")
-                            .value(download.received as f32 / self.total.max(1) as f32 * 100.),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(status)
-                            .child(
-                                Button::new("cancel")
-                                    .ghost()
-                                    .label("Pause")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                            ),
-                    )
-                    .into_any_element()
+            State::Idle => start(format!("Download ({size})")).into_any_element(),
+            State::Downloading(download, _) => {
+                div().w(px(480.)).child(download.clone()).into_any_element()
             }
             State::Failed(error) => v_flex()
                 .items_center()
@@ -327,55 +303,4 @@ fn heading(title: &'static str, text: &'static str, cx: &App) -> impl IntoElemen
                 .text_color(cx.theme().muted_foreground)
                 .child(text),
         )
-}
-
-/// Estimates how long a download still takes, once there is something to go by.
-fn remaining_time(elapsed: Duration, received: u64, total: u64) -> Option<String> {
-    const MIN_ELAPSED: Duration = Duration::from_secs(5);
-    if elapsed < MIN_ELAPSED || received == 0 {
-        return None;
-    }
-    let speed = received as f64 / elapsed.as_secs_f64();
-    let minutes = total.saturating_sub(received) as f64 / speed / 60.;
-    Some(match minutes.ceil() as u64 {
-        0 | 1 => "less than a minute left".into(),
-        minutes => format!("about {minutes} minutes left"),
-    })
-}
-
-fn format_size(bytes: u64) -> String {
-    const MEGABYTE: f64 = 1e6;
-    let megabytes = bytes as f64 / MEGABYTE;
-    if megabytes < 1000. {
-        format!("{megabytes:.0} MB")
-    } else {
-        format!("{:.1} GB", megabytes / 1000.)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remaining_time_needs_some_progress() {
-        let second = Duration::from_secs(1);
-        assert_eq!(remaining_time(second, 10, 100), None);
-        assert_eq!(remaining_time(second * 60, 0, 100), None);
-        assert_eq!(
-            remaining_time(second * 60, 10, 100).as_deref(),
-            Some("about 9 minutes left")
-        );
-        assert_eq!(
-            remaining_time(second * 60, 99, 100).as_deref(),
-            Some("less than a minute left")
-        );
-    }
-
-    #[test]
-    fn sizes_are_readable() {
-        assert_eq!(format_size(0), "0 MB");
-        assert_eq!(format_size(574_041_195), "574 MB");
-        assert_eq!(format_size(1_245_000_000), "1.2 GB");
-    }
 }

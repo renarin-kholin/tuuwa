@@ -1,8 +1,13 @@
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 use tuuwa::models::ModelStore;
+use tuuwa::update::CURRENT_VERSION;
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("tuuwa {CURRENT_VERSION}");
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()

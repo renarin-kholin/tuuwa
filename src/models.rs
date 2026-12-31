@@ -1,15 +1,17 @@
 //! The model files the application needs, and how to obtain them.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result};
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use tracing::info;
+
+use crate::fetch::{RemoteFile, fetch};
 
 /// Overrides where models are stored.
 const DIRECTORY_VARIABLE: &str = "TUUWA_MODELS_DIR";
@@ -21,23 +23,16 @@ struct ModelFile {
     sha256: &'static str,
 }
 
-const WHISPER: &str = "whisper-large-v3-turbo-q5_0.bin";
 const VOICE_ACTIVITY: &str = "silero-vad.onnx";
 /// The model that tells speakers apart, and its archive.
 const SPEAKERS: &str = "sherpa-onnx-nemotron-3-diarization-int8-2026-12-21";
 const SPEAKERS_ARCHIVE: &str = "sherpa-onnx-nemotron-3-diarization-int8.tar.bz2";
-const TRANSLATION: &str = "hy-mt3-7b-q4_k_m.gguf";
 /// The llama.cpp release that runs the translation model, and its archive.
 const LLAMA: &str = "llama-b13870";
 const LLAMA_ARCHIVE: &str = "llama-b13870.tar.gz";
 
-static FILES: &[ModelFile] = &[
-    ModelFile {
-        path: WHISPER,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-        size: 574_041_195,
-        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-    },
+/// What is needed whichever models the user chooses.
+static COMMON_FILES: &[ModelFile] = &[
     ModelFile {
         path: VOICE_ACTIVITY,
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
@@ -56,13 +51,124 @@ static FILES: &[ModelFile] = &[
         size: 33_146_214,
         sha256: "c5e8799cfecb7e3fa076fb75a57bf6193a3c26d29310ee4872edb5c12a35fc5e",
     },
-    ModelFile {
-        path: TRANSLATION,
-        url: "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf",
-        size: 5_145_531_232,
-        sha256: "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
-    },
 ];
+
+/// The models that turn speech into text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechModel {
+    #[default]
+    WhisperTurbo,
+    WhisperLarge,
+    WhisperSmall,
+}
+
+impl SpeechModel {
+    pub const ALL: [Self; 3] = [Self::WhisperTurbo, Self::WhisperLarge, Self::WhisperSmall];
+
+    fn file(self) -> &'static ModelFile {
+        match self {
+            Self::WhisperTurbo => &ModelFile {
+                path: "whisper-large-v3-turbo-q5_0.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+                size: 574_041_195,
+                sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+            },
+            Self::WhisperLarge => &ModelFile {
+                path: "whisper-large-v3-q5_0.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+                size: 1_081_140_203,
+                sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+            },
+            Self::WhisperSmall => &ModelFile {
+                path: "whisper-small-q5_1.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+                size: 190_085_487,
+                sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+            },
+        }
+    }
+}
+
+/// The models that translate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationModel {
+    #[default]
+    HyMt7b,
+    HyMt2b,
+    Plamo8b,
+    Plamo2b,
+}
+
+impl TranslationModel {
+    pub const ALL: [Self; 4] = [Self::HyMt7b, Self::Plamo8b, Self::Plamo2b, Self::HyMt2b];
+
+    fn file(self) -> &'static ModelFile {
+        match self {
+            Self::HyMt7b => &ModelFile {
+                path: "hy-mt3-7b-q4_k_m.gguf",
+                url: "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf",
+                size: 5_145_531_232,
+                sha256: "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
+            },
+            Self::HyMt2b => &ModelFile {
+                path: "hy-mt3-1.8b-q4_k_m.gguf",
+                url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf",
+                size: 1_348_432_160,
+                sha256: "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
+            },
+            Self::Plamo8b => &ModelFile {
+                path: "plamo-3-translate-8b-q4_k_m.gguf",
+                url: "https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF/resolve/main/plamo-3-translate-8b-Q4_K_M.gguf",
+                size: 5_280_445_728,
+                sha256: "94e5d3f91b421f7c8900ddaac27b11a19f7441426c954bbb25a2fd60a1640187",
+            },
+            Self::Plamo2b => &ModelFile {
+                path: "plamo-3-translate-2b-q4_k_m.gguf",
+                url: "https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/resolve/main/plamo-3-translate-2b-Q4_K_M.gguf",
+                size: 1_807_203_040,
+                sha256: "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13",
+            },
+        }
+    }
+}
+
+/// One of the models the user can choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Speech(SpeechModel),
+    Translation(TranslationModel),
+}
+
+impl Model {
+    pub fn size(self) -> u64 {
+        self.file().size
+    }
+
+    fn file(self) -> &'static ModelFile {
+        match self {
+            Self::Speech(model) => model.file(),
+            Self::Translation(model) => model.file(),
+        }
+    }
+}
+
+/// The models to use together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelChoice {
+    pub speech: SpeechModel,
+    pub translation: TranslationModel,
+}
+
+impl ModelChoice {
+    fn files(self) -> impl Iterator<Item = &'static ModelFile> {
+        COMMON_FILES
+            .iter()
+            .chain([self.speech.file(), self.translation.file()])
+    }
+}
 
 /// A directory holding the model files.
 #[derive(Clone, Debug)]
@@ -86,8 +192,8 @@ impl ModelStore {
         Self { root: root.into() }
     }
 
-    pub fn whisper(&self) -> PathBuf {
-        self.root.join(WHISPER)
+    pub fn path(&self, model: Model) -> PathBuf {
+        self.root.join(model.file().path)
     }
 
     pub fn voice_activity(&self) -> PathBuf {
@@ -100,25 +206,30 @@ impl ModelStore {
             .join("nemotron-3-diarization.int8.onnx")
     }
 
-    pub fn translation(&self) -> PathBuf {
-        self.root.join(TRANSLATION)
-    }
-
     /// The program that runs the translation model.
     pub fn llama_server(&self) -> PathBuf {
         self.root.join(LLAMA).join("llama-server")
     }
 
-    /// Whether everything is in place. Files only get their final name once their
-    /// checksum was verified, so checking the size is enough here.
-    pub fn is_complete(&self) -> bool {
-        self.missing_size() == 0 && self.llama_server().exists() && self.speakers().exists()
+    /// Whether everything for `choice` is in place. Files only get their final name
+    /// once their checksum was verified, so checking the size is enough here.
+    pub fn is_complete(&self, choice: ModelChoice) -> bool {
+        self.missing_size(choice) == 0 && self.llama_server().exists() && self.speakers().exists()
     }
 
-    /// The number of bytes that still need to be downloaded.
-    pub fn missing_size(&self) -> u64 {
-        FILES
-            .iter()
+    pub fn is_installed(&self, model: Model) -> bool {
+        self.has(model.file())
+    }
+
+    /// Frees the space a model takes. It can be downloaded again.
+    pub fn remove(&self, model: Model) -> Result<()> {
+        fs::remove_file(self.path(model)).context("could not remove the model")
+    }
+
+    /// The number of bytes that still need to be downloaded for `choice`.
+    pub fn missing_size(&self, choice: ModelChoice) -> u64 {
+        choice
+            .files()
             .filter(|file| !self.has(file))
             .map(|file| file.size)
             .sum()
@@ -128,11 +239,16 @@ impl ModelStore {
         fs::metadata(self.root.join(file.path)).is_ok_and(|metadata| metadata.len() == file.size)
     }
 
-    /// Downloads whatever is missing, continuing earlier partial downloads.
+    /// Downloads whatever is missing for `choice`, continuing earlier partial downloads.
     ///
     /// `progress` receives how many of the initially missing bytes are in place.
     /// Returns early without an error once `cancelled` is set.
-    pub fn download(&self, cancelled: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<()> {
+    pub fn download(
+        &self,
+        choice: ModelChoice,
+        cancelled: &AtomicBool,
+        mut progress: impl FnMut(u64),
+    ) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         // A cancelled download may take a moment to stop. Two of them writing to
         // the same file would corrupt it.
@@ -140,10 +256,18 @@ impl ModelStore {
         lock.lock()?;
 
         let mut completed = 0;
-        for file in FILES.iter().filter(|file| !self.has(file)) {
+        for file in choice.files().filter(|file| !self.has(file)) {
             info!("downloading {}", file.path);
-            self.fetch(file, cancelled, |bytes| progress(completed + bytes))
-                .with_context(|| format!("could not download {}", file.path))?;
+            let remote = RemoteFile {
+                url: file.url,
+                size: file.size,
+                sha256: file.sha256,
+            };
+            let target = self.root.join(file.path);
+            fetch(&target, remote, cancelled, |bytes| {
+                progress(completed + bytes)
+            })
+            .with_context(|| format!("could not download {}", file.path))?;
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -175,94 +299,12 @@ impl ModelStore {
         fs::remove_dir_all(&temporary)?;
         Ok(())
     }
-
-    fn fetch(
-        &self,
-        file: &ModelFile,
-        cancelled: &AtomicBool,
-        mut progress: impl FnMut(u64),
-    ) -> Result<()> {
-        let target = self.root.join(file.path);
-        let partial = target.with_added_extension("part");
-        fs::create_dir_all(target.parent().unwrap_or(&self.root))?;
-
-        let mut hasher = Sha256::new();
-        let mut written = hash_existing(&partial, &mut hasher)?;
-        if written > file.size {
-            fs::remove_file(&partial)?;
-            hasher = Sha256::new();
-            written = 0;
-        }
-
-        if written < file.size {
-            let mut request = ureq::get(file.url);
-            if written > 0 {
-                request = request.header("Range", format!("bytes={written}-"));
-            }
-            let response = request.call()?;
-            let resumed = response.status() == 206;
-            if !resumed {
-                hasher = Sha256::new();
-                written = 0;
-            }
-            let mut output = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(resumed)
-                .truncate(!resumed)
-                .open(&partial)?;
-            // One extra byte is enough to notice a file that is too long.
-            let mut body = response
-                .into_body()
-                .into_reader()
-                .take(file.size - written + 1);
-            let mut buffer = vec![0; 256 * 1024];
-            loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let count = match body.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                output.write_all(&buffer[..count])?;
-                hasher.update(&buffer[..count]);
-                written += count as u64;
-                progress(written);
-            }
-            output.sync_all()?;
-        }
-
-        ensure!(
-            written >= file.size,
-            "the connection closed early, try again to continue"
-        );
-        if format!("{:x}", hasher.finalize()) != file.sha256 {
-            fs::remove_file(&partial)?;
-            bail!("the downloaded file is corrupt, try again");
-        }
-        fs::rename(&partial, &target)?;
-        Ok(())
-    }
-}
-
-/// Feeds an earlier partial download into `hasher` and returns its length.
-fn hash_existing(path: &Path, hasher: &mut Sha256) -> Result<u64> {
-    match File::open(path) {
-        Ok(mut file) => Ok(io::copy(&mut file, hasher)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, BufReader};
-    use std::net::TcpListener;
+    use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::thread;
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -271,7 +313,11 @@ mod tests {
 
     #[test]
     fn manifest_is_well_formed() {
-        for file in FILES {
+        let speech = SpeechModel::ALL.map(SpeechModel::file);
+        let translation = TranslationModel::ALL.map(TranslationModel::file);
+        let mut paths = HashSet::new();
+        for file in COMMON_FILES.iter().chain(speech).chain(translation) {
+            assert!(paths.insert(file.path), "{} is not unique", file.path);
             assert!(file.url.starts_with("https://"), "{}", file.path);
             assert_eq!(file.sha256.len(), 64, "{}", file.path);
             assert!(file.size > 0, "{}", file.path);
@@ -279,45 +325,6 @@ mod tests {
     }
 
     const CONTENT: &[u8] = b"0123456789";
-    const CONTENT_SHA256: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
-
-    /// Serves `CONTENT` once, honoring range requests. Returns its description.
-    fn serve(sha256: &'static str) -> ModelFile {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/model", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut start = None;
-            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
-                let line = line.unwrap().to_lowercase();
-                if let Some(range) = line.strip_prefix("range: bytes=") {
-                    start = range.trim_end_matches('-').parse::<usize>().ok();
-                }
-                if line.is_empty() {
-                    break;
-                }
-            }
-            let status = if start.is_some() {
-                "206 Partial Content"
-            } else {
-                "200 OK"
-            };
-            let body = &CONTENT[start.unwrap_or(0)..];
-            let length = body.len();
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n"
-            )
-            .unwrap();
-            stream.write_all(body).unwrap();
-        });
-        ModelFile {
-            path: "nested/model",
-            url: url.leak(),
-            size: CONTENT.len() as u64,
-            sha256,
-        }
-    }
 
     /// A store in a fresh directory that is deleted afterwards.
     struct TemporaryStore(ModelStore);
@@ -335,33 +342,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.root);
         }
-    }
-
-    #[test]
-    fn interrupted_downloads_continue() {
-        let store = TemporaryStore::new("resume");
-        let file = serve(CONTENT_SHA256);
-        fs::write(store.0.root.join("nested/model.part"), &CONTENT[..4]).unwrap();
-
-        let mut reported = Vec::new();
-        store
-            .0
-            .fetch(&file, &AtomicBool::new(false), |bytes| reported.push(bytes))
-            .unwrap();
-        assert!(store.0.has(&file));
-        assert_eq!(fs::read(store.0.root.join(file.path)).unwrap(), CONTENT);
-        assert!(reported.iter().all(|bytes| *bytes > 4));
-        assert_eq!(reported.last(), Some(&file.size));
-    }
-
-    #[test]
-    fn corrupt_downloads_are_discarded() {
-        let store = TemporaryStore::new("corrupt");
-        let file = serve("not the right checksum");
-        let result = store.0.fetch(&file, &AtomicBool::new(false), |_| {});
-        assert!(result.unwrap_err().to_string().contains("corrupt"));
-        assert!(!store.0.has(&file));
-        assert!(!store.0.root.join("nested/model.part").exists());
     }
 
     #[test]
@@ -388,6 +368,7 @@ mod tests {
     #[test]
     fn an_empty_directory_is_incomplete() {
         let store = ModelStore::new(std::env::temp_dir().join("tuuwa-does-not-exist"));
-        assert!(!store.is_complete());
+        assert!(!store.is_complete(ModelChoice::default()));
+        assert!(!store.is_installed(Model::Speech(SpeechModel::default())));
     }
 }

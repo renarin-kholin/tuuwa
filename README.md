@@ -36,8 +36,13 @@ speakers apart, and subtitles every sentence in your language.
   clear from context.
 - **Honest about doubts:** short remarks that could be meant differently are marked,
   together with the other meaning.
+- **Floating captions:** the latest sentences stay above all other windows, even in
+  fullscreen. Clicks go through to whatever is below.
+- **History:** conversations are saved as they happen. Search, reopen, export or delete
+  them at any time.
 - **Private:** no audio or text leaves your computer. The network is only used to
-  download the models once. If the app you follow stops playing, Tuuwa waits for it
+  download models and to look for updates. Audio is never saved, and saving transcripts can be turned
+  off. If the app you follow stops playing, Tuuwa waits for it
   and never switches to your microphone.
 
 <picture>
@@ -49,12 +54,34 @@ speakers apart, and subtitles every sentence in your language.
 
 You need:
 
-- Linux on x86-64 with PipeWire
-- A GPU with Vulkan support and about 7 GB of free memory. With less, parts of the
-  models run on the CPU, which may not keep up with live speech.
-- About 6 GB of disk space for the models
-- To build it: [Rust](https://rustup.rs), `cmake`, `clang`, `pkg-config`, `glslc`, and
-  the development files for PipeWire and Vulkan
+- Linux on x86-64 with PipeWire, as recent as Ubuntu 24.04, Fedora 40 or Debian 13
+- A GPU with Vulkan support. The best models need about 7 GB of its memory, the light
+  ones about 3 GB. With less, parts of them run on the CPU, which may not keep up with
+  live speech.
+- 3 to 6 GB of disk space for the models
+
+Download `Tuuwa-x86_64.AppImage` from the
+[latest release](https://github.com/renarin-kholin/tuuwa/releases/latest), make it
+executable and start it:
+
+```sh
+chmod +x Tuuwa-x86_64.AppImage
+./Tuuwa-x86_64.AppImage
+```
+
+It adds itself to the application menu. When there is a new version, Tuuwa offers to
+update itself. Both can be turned off in the settings.
+
+To check that a download was built from this repository, use the GitHub CLI:
+
+```sh
+gh attestation verify Tuuwa-x86_64.AppImage --repo renarin-kholin/tuuwa
+```
+
+### Build from source
+
+This needs [Rust](https://rustup.rs), `cmake`, `clang`, `pkg-config`, `glslc`, and the
+development files for PipeWire, Vulkan and xkbcommon.
 
 ```sh
 git clone https://github.com/renarin-kholin/tuuwa.git
@@ -82,6 +109,28 @@ native libraries and takes a few minutes.
 If only one language is spoken, choosing it under **Spoken** makes recognition faster
 and more reliable.
 
+**Captions** shows the latest sentences above all other windows. Drag them by the handle
+to move them anywhere on the screen. The buttons next to it change the text size and
+close them.
+
+![Floating captions with the names of the speakers](docs/images/captions.png)
+
+**History** lists earlier conversations. They are stored in
+`~/.local/share/tuuwa/conversations`, in files that only you can read. **New** starts a
+new conversation and keeps the last one.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-history.png">
+  <img src="docs/images/light-history.png" alt="The list of saved conversations next to one of them">
+</picture>
+
+**Settings** has the choice of [models](#models), the appearance, text sizes and more.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-settings.png">
+  <img src="docs/images/light-settings.png" alt="The settings, with a list of models to choose from">
+</picture>
+
 Models are stored in `~/.local/share/tuuwa/models`. Set `TUUWA_MODELS_DIR` to keep
 them elsewhere.
 
@@ -94,6 +143,9 @@ them elsewhere.
 - Someone new is "Unknown" until they have spoken for about two seconds in total.
 - Switching languages between sentences works, but if it happens without any pause, one
   of the sentences may be missing. Languages mixed within a sentence are often misheard.
+- Captions need a desktop with the `wlr-layer-shell` protocol, such as KDE Plasma, Sway
+  or Hyprland, to stay above fullscreen windows. Elsewhere, for example on GNOME, they
+  are an ordinary popup window.
 - Bosnian, Faroese, Hausa, Lingala, Maori, Occitan, Shona and Yoruba are transcribed
   but not translated.
 
@@ -106,7 +158,7 @@ flowchart LR
     speech -- audio --> speakers[speakers<br>Nemotron]
     speakers -- who spoke when --> speech
     speech --> transcript[ui<br>transcript]
-    transcript -- sentence and context --> translation[translation<br>Hy-MT3]
+    transcript -- sentence and context --> translation[translation<br>Hy-MT3 or PLaMo]
     translation --> transcript
 ```
 
@@ -129,12 +181,25 @@ models. Linking llama.cpp is not possible, as it clashes with whisper.cpp.
 
 ## Models
 
-| Purpose             | Model                                                                                             | License    |
-| ------------------- | ------------------------------------------------------------------------------------------------- | ---------- |
-| Speech recognition  | [Whisper large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp), 5-bit                      | MIT        |
-| Translation         | [Hy-MT3 7B](https://huggingface.co/tencent/Hy-MT3-7B-GGUF), 4-bit                                  | Apache 2.0 |
-| Speaker recognition | [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization), 8-bit              | OpenMDW 1.1 |
-| Voice activity      | [Silero VAD](https://github.com/snakers4/silero-vad)                                               | MIT        |
+The recommended models are used unless you choose others in the settings. Switching
+works during a conversation.
+
+| Purpose             | Model                                                                             | Download | License       |
+| ------------------- | --------------------------------------------------------------------------------- | -------- | ------------- |
+| Speech recognition  | [Whisper large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp) (recommended) | 574 MB   | MIT           |
+|                     | Whisper large-v3                                                                  | 1.1 GB   | MIT           |
+|                     | Whisper small                                                                     | 190 MB   | MIT           |
+| Translation         | [Hy-MT3 7B](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (recommended)          | 5.1 GB   | Apache 2.0    |
+|                     | [PLaMo 3 Translate 8B](https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF)    | 5.3 GB   | [PLaMo][plamo] |
+|                     | [PLaMo 3 Translate 2B](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF)    | 1.8 GB   | [PLaMo][plamo] |
+|                     | [Hy-MT3 1.8B](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)                    | 1.3 GB   | Apache 2.0    |
+| Speaker recognition | [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)    | 68 MB    | OpenMDW 1.1   |
+| Voice activity      | [Silero VAD](https://github.com/snakers4/silero-vad)                              | 1 MB     | MIT           |
+
+The PLaMo models are made for Japanese and translate to 53 languages, the others to about
+100. They are free for personal use, but companies need to register with the developer.
+
+[plamo]: https://plamo.preferredai.jp/info/plamo-community-license-en
 
 ## Development
 
@@ -151,6 +216,13 @@ cargo run --release --example capture
 # Render the interface to image files, which is how the screenshots above are made
 TUUWA_SCREENSHOTS=/some/directory cargo test --release screenshots -- --ignored
 ```
+
+### Releases
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org). From
+them, a pull request with the next version and the changelog is kept up to date. Merging
+it builds the AppImage and publishes the release. To build an AppImage yourself, run
+`packaging/appimage.sh`.
 
 The interface is built with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit), with icons from

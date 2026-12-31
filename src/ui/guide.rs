@@ -185,7 +185,7 @@ fn steps(purpose: Purpose, progress: &Progress) -> Vec<Step> {
 }
 
 /// Things worth knowing while the models are downloaded.
-pub fn tips(purpose: Purpose) -> [&'static str; 3] {
+pub fn tips(purpose: Purpose) -> [&'static str; 5] {
     let first = match purpose {
         Purpose::Call => {
             "Join your call before choosing it. Apps are listed while they play sound."
@@ -197,6 +197,8 @@ pub fn tips(purpose: Purpose) -> [&'static str; 3] {
         first,
         "Gray text is what was said, the text below it is the translation.",
         "Remarks marked with a question mark could be meant differently. Do not rely on them.",
+        "Captions float above other windows, so you can keep looking at the call or video.",
+        "Conversations are saved on this computer. You can turn that off in the history.",
     ]
 }
 

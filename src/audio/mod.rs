@@ -3,6 +3,8 @@
 mod pipewire;
 mod source;
 
+use serde::{Deserialize, Serialize};
+
 pub use self::pipewire::AudioService;
 pub use self::source::{AudioSource, SourceId, SourceKind};
 
@@ -10,7 +12,8 @@ pub use self::source::{AudioSource, SourceId, SourceKind};
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// Which side of the conversation audio belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Track {
     /// What the user chose to follow. Any number of people may speak.
     Conversation,

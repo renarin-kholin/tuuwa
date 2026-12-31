@@ -10,13 +10,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use super::diarizer::{Activity, Diarizer, FRAME, MAX_SPEAKERS};
 use crate::audio::SAMPLE_RATE;
 
 /// Someone taking part in the conversation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Speaker {
     /// The person using the application, heard through their own microphone.
     User,

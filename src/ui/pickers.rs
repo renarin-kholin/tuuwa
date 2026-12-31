@@ -1,6 +1,7 @@
 //! Entries of the dropdowns for sources and languages.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{SearchableVec, SelectGroup, SelectItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
@@ -12,6 +13,30 @@ use crate::language::Language;
 pub type SourceItems = SearchableVec<SelectGroup<SourceItem>>;
 pub type MicrophoneItems = SearchableVec<MicrophoneItem>;
 pub type LanguageItems<T> = SearchableVec<LanguageItem<T>>;
+
+/// Buttons for choosing one of a few options.
+pub fn choices<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
+    selected: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    h_flex().gap_1().children(
+        options
+            .into_iter()
+            .enumerate()
+            .map(|(index, (value, label))| {
+                let on_select = on_select.clone();
+                let button = Button::new((id, index)).small().label(label);
+                let button = if value == selected {
+                    button.primary()
+                } else {
+                    button.outline()
+                };
+                button.on_click(move |_, window, cx| on_select(value, window, cx))
+            }),
+    )
+}
 
 /// An audio source to listen to.
 #[derive(Clone)]

@@ -1,5 +1,7 @@
 //! The languages that can be recognized, and mostly also translated.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
 /// A spoken language, identified the same way across every model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Language {
@@ -56,6 +58,20 @@ impl Language {
             "tl" => Some("Filipino"),
             _ => Some(self.name),
         }
+    }
+}
+
+// Languages are stored by their code, as everything else about them may change.
+impl Serialize for Language {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code)
+    }
+}
+
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Self::from_code(&code).ok_or_else(|| de::Error::custom(format!("unknown language {code}")))
     }
 }
 

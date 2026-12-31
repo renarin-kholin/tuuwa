@@ -4,5 +4,5 @@ Name=Tuuwa
 Comment=Live transcription and translation
 Exec=tuuwa
 Icon=tuuwa
-Categories=AudioVideo;Audio;Utility;
+Categories=AudioVideo;Audio;
 StartupWMClass=tuuwa

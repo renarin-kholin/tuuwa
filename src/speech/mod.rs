@@ -26,7 +26,7 @@ use self::speaker::{SpeakerTracker, Voice};
 use self::voice_activity::{Boundary, Segmenter, SileroDetector};
 use crate::audio::{Chunk, SAMPLE_RATE, Track};
 use crate::language::Language;
-use crate::models::ModelStore;
+use crate::models::{Model, ModelChoice, ModelStore, SpeechModel};
 
 const SECOND: usize = SAMPLE_RATE as usize;
 /// New audio needed before drafting again. The GPU is idle in between.
@@ -63,8 +63,18 @@ pub struct Session {
     pub forget_speakers: bool,
 }
 
+/// Something for the speech thread to do.
+pub enum Command {
+    /// Transcribe a session, once the ones before it have ended.
+    Transcribe(Session),
+    /// Use another model from now on.
+    UseModel(SpeechModel),
+}
+
 /// Identifies a sentence. Later sentences have greater identifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SentenceId(pub u64);
 
 /// Progress of the speech pipeline.
@@ -72,6 +82,8 @@ pub struct SentenceId(pub u64);
 pub enum SpeechEvent {
     /// The models are loaded.
     Ready,
+    /// Another model could not be loaded, so `kept` remains in use.
+    ModelRejected { kept: SpeechModel, reason: String },
     /// The current wording of the sentence being spoken. Empty if there is none.
     Draft {
         track: Track,
@@ -96,18 +108,19 @@ pub enum SpeechEvent {
     Failed(String),
 }
 
-/// Loads the models on a new thread, which then works through `sessions`.
+/// Loads the models on a new thread, which then works through `commands`.
 ///
-/// The thread ends when the `sessions` channel closes.
+/// The thread ends when the `commands` channel closes.
 pub fn spawn(
     models: ModelStore,
-    sessions: Receiver<Session>,
+    choice: ModelChoice,
+    commands: Receiver<Command>,
     events: Sender<SpeechEvent>,
 ) -> Result<()> {
     thread::Builder::new()
         .name("speech".into())
         .spawn(move || {
-            if let Err(error) = run(&models, &sessions, &events) {
+            if let Err(error) = run(&models, choice.speech, &commands, &events) {
                 error!("speech recognition failed: {error:#}");
                 // Fails only while the application is shutting down.
                 let _ = events.send_blocking(SpeechEvent::Failed(format!("{error:#}")));
@@ -119,18 +132,33 @@ pub fn spawn(
 
 fn run(
     models: &ModelStore,
-    sessions: &Receiver<Session>,
+    mut model: SpeechModel,
+    commands: &Receiver<Command>,
     events: &Sender<SpeechEvent>,
 ) -> Result<()> {
-    let mut pipeline = Pipeline::load(models)?;
-    if events.send_blocking(SpeechEvent::Ready).is_err() {
-        return Ok(());
-    }
-    while let Ok(session) = sessions.recv_blocking() {
-        pipeline.run(session, |event| {
-            // Fails only while the application is shutting down.
-            let _ = events.send_blocking(event);
-        })?;
+    // Sending fails only while the application is shutting down.
+    let emit = |event| {
+        let _ = events.send_blocking(event);
+    };
+    let mut pipeline = Pipeline::load(models, model)?;
+    emit(SpeechEvent::Ready);
+    while let Ok(command) = commands.recv_blocking() {
+        match command {
+            Command::Transcribe(session) => pipeline.run(session, emit)?,
+            Command::UseModel(other) => {
+                match Recognizer::load(&models.path(Model::Speech(other))) {
+                    Ok(recognizer) => {
+                        pipeline.recognizer = recognizer;
+                        model = other;
+                    }
+                    Err(error) => emit(SpeechEvent::ModelRejected {
+                        kept: model,
+                        reason: format!("{error:#}"),
+                    }),
+                }
+                emit(SpeechEvent::Ready);
+            }
+        }
     }
     Ok(())
 }
@@ -184,7 +212,7 @@ struct Unconfirmed {
 }
 
 impl Pipeline {
-    pub fn load(models: &ModelStore) -> Result<Self> {
+    pub fn load(models: &ModelStore, model: SpeechModel) -> Result<Self> {
         let lane = |track| -> Result<Lane> {
             Ok(Lane {
                 track,
@@ -194,7 +222,7 @@ impl Pipeline {
         };
         Ok(Self {
             lanes: [lane(Track::Conversation)?, lane(Track::User)?],
-            recognizer: Recognizer::load(&models.whisper())?,
+            recognizer: Recognizer::load(&models.path(Model::Speech(model)))?,
             speakers: SpeakerTracker::load(&models.speakers())?,
             languages: Vec::new(),
             heard: VecDeque::new(),
