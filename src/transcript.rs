@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::audio::Track;
 use crate::language::{Language, has_foreign_words};
 use crate::speech::{SentenceId, Speaker};
@@ -15,7 +17,8 @@ const MIN_CONTEXT: usize = 8;
 const CONTEXT_STEP: usize = 8;
 
 /// Whether and how a piece of text can be read in the target language.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Translation {
     /// The text is in the target language already.
     NotNeeded,
@@ -31,7 +34,7 @@ pub enum Translation {
 }
 
 /// A finished sentence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     id: SentenceId,
     track: Track,
@@ -68,7 +71,81 @@ pub struct Transcript {
     generation: u64,
 }
 
+/// A transcript without what only matters while the conversation goes on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTranscript {
+    target: Language,
+    entries: Vec<Entry>,
+    names: Vec<(Speaker, String)>,
+    merged: Vec<(Speaker, Speaker)>,
+}
+
+impl SavedTranscript {
+    /// The first sentence, in the user's language if possible.
+    pub fn preview(&self) -> &str {
+        self.entries.first().map_or("", Entry::readable)
+    }
+
+    /// Everything that was said, its translations, and the names of the speakers.
+    pub fn texts(&self) -> String {
+        let mut texts: Vec<&str> = self.names.iter().map(|(_, name)| name.as_str()).collect();
+        for entry in &self.entries {
+            texts.push(&entry.text);
+            if let Translation::Done { text, .. } = &entry.translation {
+                texts.push(text);
+            }
+        }
+        texts.join("\n")
+    }
+}
+
+impl From<SavedTranscript> for Transcript {
+    fn from(saved: SavedTranscript) -> Self {
+        let mut transcript = Self::new(saved.target);
+        transcript.entries = saved.entries;
+        for entry in &mut transcript.entries {
+            // Nobody is working on it anymore.
+            if entry.translation == Translation::Pending {
+                entry.translation = Translation::Unavailable;
+            }
+        }
+        transcript.names = saved.names.into_iter().collect();
+        transcript.merged = saved.merged.into_iter().collect();
+        transcript
+    }
+}
+
+impl Entry {
+    /// The translation if there is one, or else what was said.
+    pub fn readable(&self) -> &str {
+        match &self.translation {
+            Translation::Done { text, .. } => text,
+            _ => &self.text,
+        }
+    }
+}
+
+impl Draft {
+    /// The translation if there is one, or else what was said.
+    pub fn readable(&self) -> &str {
+        self.translation.as_deref().unwrap_or(&self.text)
+    }
+}
+
 impl Transcript {
+    pub fn to_saved(&self) -> SavedTranscript {
+        let mut names: Vec<_> = self.names.clone().into_iter().collect();
+        let mut merged: Vec<_> = self.merged.clone().into_iter().collect();
+        names.sort_unstable();
+        merged.sort_unstable();
+        SavedTranscript {
+            target: self.target,
+            entries: self.entries.clone(),
+            names,
+            merged,
+        }
+    }
+
     pub fn new(target: Language) -> Self {
         Self {
             target,
@@ -241,6 +318,18 @@ impl Transcript {
             Translation::Done { alternative, .. } => *alternative = Some(other),
             _ => return None,
         }
+        Some(position)
+    }
+
+    /// Notes that a sentence cannot be translated. Returns its row.
+    pub fn untranslatable(&mut self, request: &Request) -> Option<usize> {
+        let Subject::Sentence(position) = request.subject else {
+            return None;
+        };
+        if !self.is_current(request) {
+            return None;
+        }
+        self.entries.get_mut(position)?.translation = Translation::Unavailable;
         Some(position)
     }
 
@@ -539,6 +628,23 @@ mod tests {
         assert_eq!(transcript.speaker_count(), 1);
         transcript.rename_speaker(Speaker::Other(1), "Grace");
         assert_eq!(transcript.speaker_name(Some(Speaker::Other(0))), "Grace");
+    }
+
+    #[test]
+    fn saving_keeps_everything_that_matters() {
+        let mut transcript = Transcript::new(language("en"));
+        let request = say(&mut transcript, "Hallo", "de").unwrap();
+        transcript.translated(&request, "Hello".into());
+        let _ = say(&mut transcript, "Tschüss", "de");
+        transcript.rename_speaker(Speaker::Other(0), "Ada");
+
+        let saved = transcript.to_saved();
+        assert_eq!(saved.preview(), "Hello");
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored = Transcript::from(serde_json::from_str::<SavedTranscript>(&json).unwrap());
+        assert_eq!(restored.to_plain_text(), transcript.to_plain_text());
+        assert_eq!(restored.speaker_name(Some(Speaker::Other(0))), "Ada");
+        assert_eq!(restored.entries()[1].translation, Translation::Unavailable);
     }
 
     #[test]

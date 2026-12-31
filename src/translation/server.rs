@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 use ureq::Agent;
 
+use super::prompt::Prompt;
+
 /// Loading takes a few seconds from a fast disk, but possibly much longer.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -56,22 +58,40 @@ impl Server {
     }
 
     /// Answers `prompt` with the most likely text.
-    pub fn complete(&self, prompt: &str) -> Result<String> {
+    pub fn complete(&self, prompt: &Prompt) -> Result<String> {
+        // `cache_prompt` reuses the work for the part shared with the last prompt.
+        let (path, body, answer) = match prompt {
+            Prompt::Message(message) => (
+                "/v1/chat/completions",
+                json!({
+                    "messages": [{ "role": "user", "content": message }],
+                    "temperature": 0,
+                    "max_tokens": MAX_ANSWER_TOKENS,
+                    "cache_prompt": true,
+                }),
+                "/choices/0/message/content",
+            ),
+            Prompt::Text { text, stop } => (
+                "/completion",
+                json!({
+                    "prompt": text,
+                    "stop": stop,
+                    "temperature": 0,
+                    "n_predict": MAX_ANSWER_TOKENS,
+                    "cache_prompt": true,
+                }),
+                "/content",
+            ),
+        };
         let mut response = self
             .agent
-            .post(format!("{}/v1/chat/completions", self.address))
+            .post(format!("{}{path}", self.address))
             .header("Authorization", format!("Bearer {}", self.key))
-            .send_json(json!({
-                "messages": [{ "role": "user", "content": prompt }],
-                "temperature": 0,
-                "max_tokens": MAX_ANSWER_TOKENS,
-                // Reuse the work done for the part shared with the last prompt.
-                "cache_prompt": true,
-            }))
+            .send_json(body)
             .context("the translation model did not answer")?;
-        let answer: Value = response.body_mut().read_json()?;
-        answer["choices"][0]["message"]["content"]
-            .as_str()
+        let body: Value = response.body_mut().read_json()?;
+        body.pointer(answer)
+            .and_then(Value::as_str)
             .map(str::to_owned)
             .context("the translation model gave an unexpected answer")
     }

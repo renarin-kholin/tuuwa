@@ -1,0 +1,27 @@
+name: Package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    # Its libraries decide which distributions the AppImage runs on.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: packaging/appimage.sh dist
+      - name: Check that it starts
+        run: dist/Tuuwa-x86_64.AppImage --appimage-extract-and-run --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage
+          path: dist/Tuuwa-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 14

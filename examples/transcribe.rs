@@ -3,6 +3,8 @@
 //! Every line starts with the seconds since playback began, which makes this
 //! useful for judging latency and accuracy after changing the pipeline.
 //!
+//! It uses the models chosen in the settings.
+//!
 //! ```sh
 //! cargo run --release --example transcribe -- conversation.wav en
 //! ```
@@ -17,9 +19,10 @@ use tracing_subscriber::EnvFilter;
 use tuuwa::audio::{Chunk, SAMPLE_RATE, Track};
 use tuuwa::language::Language;
 use tuuwa::models::ModelStore;
+use tuuwa::settings::Settings;
 use tuuwa::speech::{Pipeline, Session, SpeechEvent};
 use tuuwa::transcript::Transcript;
-use tuuwa::translation::{self, Subject, TranslationEvent};
+use tuuwa::translation::{self, Command, Subject, TranslationEvent};
 
 /// Audio sent at once, similar to what PipeWire delivers.
 const CHUNK: usize = SAMPLE_RATE as usize / 50;
@@ -46,10 +49,11 @@ fn main() -> Result<()> {
     samples.resize(samples.len() + SAMPLE_RATE as usize, 0.);
 
     let models = ModelStore::open_default()?;
-    let mut pipeline = Pipeline::load(&models)?;
+    let choice = Settings::load().models;
+    let mut pipeline = Pipeline::load(&models, choice.speech)?;
     let (requests, request_queue) = mpsc::channel();
     let (events, translations) = async_channel::unbounded();
-    translation::spawn(models, request_queue, events)?;
+    translation::spawn(models, choice, request_queue, events)?;
     ensure!(
         translations.recv_blocking()? == TranslationEvent::Ready,
         "the translation model could not be loaded"
@@ -127,11 +131,11 @@ fn main() -> Result<()> {
                 println!("{seconds:6.2}  #{} was said by {name}", id.0);
                 None
             }
-            SpeechEvent::Ready | SpeechEvent::Failed(_) => None,
+            SpeechEvent::Ready | SpeechEvent::ModelRejected { .. } | SpeechEvent::Failed(_) => None,
         };
         if let Some(request) = request {
             // Fails only if translation did, which the printer reports.
-            let _ = requests.send(request);
+            let _ = requests.send(Command::Translate(request));
         }
     })?;
 

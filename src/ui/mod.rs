@@ -1,20 +1,30 @@
 //! The application window.
 
 mod assets;
+mod captions;
+mod download;
 mod guide;
+mod history;
 mod pickers;
+mod settings;
 mod setup;
 mod workspace;
 
-use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, Subscription, Window, WindowOptions, div, px, size, svg};
+use gpui_kit::{
+    App, Context, Entity, Global, Pixels, Size, Subscription, Window, WindowBounds, WindowOptions,
+    div, px, size, svg,
+};
+
+use tracing::warn;
 
 pub use self::assets::Assets;
 use self::setup::{ModelsReady, Setup};
 use self::workspace::Workspace;
+use crate::desktop;
 use crate::models::ModelStore;
-use crate::settings::Settings;
+use crate::settings::{Appearance, Settings, TextSize};
 
 const APP_ID: &str = "tuuwa";
 
@@ -22,13 +32,15 @@ const APP_ID: &str = "tuuwa";
 pub fn run(models: ModelStore) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        gpui_kit::open_window(window_options(), cx, |window, cx| {
+        gpui_kit::open_window(window_options(cx), cx, |window, cx| {
+            // Captions may still be open, but are of no use on their own.
+            let main_window = window.window_handle().window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == main_window {
+                    cx.quit();
+                }
+            })
+            .detach();
             cx.new(|cx| Tuuwa::new(models, window, cx))
         })
         .detach_and_log_err(cx);
@@ -36,11 +48,65 @@ pub fn run(models: ModelStore) {
     });
 }
 
-fn window_options() -> WindowOptions {
+/// Large enough to read along comfortably, but leaving room for other windows.
+const WINDOW_SIZE: Size<Pixels> = size(px(1040.), px(720.));
+const MIN_WINDOW_SIZE: Size<Pixels> = size(px(840.), px(480.));
+
+fn window_options(cx: &App) -> WindowOptions {
+    let screen = cx.primary_display().map(|display| display.bounds().size);
+    let size = fit_window(screen);
     WindowOptions {
         app_id: Some(APP_ID.into()),
-        window_min_size: Some(size(px(840.), px(480.))),
+        window_bounds: Some(WindowBounds::centered(None, size, cx)),
+        window_min_size: Some(MIN_WINDOW_SIZE),
         ..TitleBar::window_options()
+    }
+}
+
+/// Chooses the size of a new window, which is smaller than usual on small screens.
+fn fit_window(screen: Option<Size<Pixels>>) -> Size<Pixels> {
+    const SHARE: f32 = 0.85;
+    let Some(screen) = screen.filter(|screen| screen.width > px(0.) && screen.height > px(0.))
+    else {
+        return WINDOW_SIZE;
+    };
+    size(
+        WINDOW_SIZE
+            .width
+            .min(screen.width * SHARE)
+            .max(MIN_WINDOW_SIZE.width),
+        WINDOW_SIZE
+            .height
+            .min(screen.height * SHARE)
+            .max(MIN_WINDOW_SIZE.height),
+    )
+}
+
+/// The user's wish regarding light and dark colors, for whenever the system changes.
+struct ChosenAppearance(Appearance);
+
+impl Global for ChosenAppearance {}
+
+/// Makes the interface look the way the user wants.
+fn apply_appearance(settings: &Settings, window: &mut Window, cx: &mut App) {
+    cx.set_global(ChosenAppearance(settings.appearance));
+    update_theme(window, cx);
+    Theme::global_mut(cx).font_size = match settings.text_size {
+        TextSize::Small => px(14.),
+        TextSize::Medium => px(16.),
+        TextSize::Large => px(19.),
+    };
+    cx.refresh_windows();
+}
+
+fn update_theme(window: &mut Window, cx: &mut App) {
+    let appearance = cx
+        .try_global::<ChosenAppearance>()
+        .map_or(Appearance::System, |chosen| chosen.0);
+    match appearance {
+        Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
 }
 
@@ -57,15 +123,21 @@ enum Screen {
 
 impl Tuuwa {
     pub fn new(models: ModelStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Theme::sync_system_appearance(Some(window), cx);
+        let settings = Settings::load();
+        apply_appearance(&settings, window, cx);
+        if settings.shows_in_menu
+            && let Err(error) = desktop::add_to_menu()
+        {
+            warn!("could not add Tuuwa to the application menu: {error:#}");
+        }
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            update_theme(window, cx);
         })];
 
-        let screen = if models.is_complete() {
+        let screen = if models.is_complete(settings.models) {
             Screen::Workspace(cx.new(|cx| Workspace::new(models, window, cx)))
         } else {
-            let setup = cx.new(|cx| Setup::new(models.clone(), Settings::load(), window, cx));
+            let setup = cx.new(|cx| Setup::new(models.clone(), settings, window, cx));
             subscriptions.push(cx.subscribe_in(
                 &setup,
                 window,
@@ -153,6 +225,19 @@ mod tests {
     use gpui_kit::HeadlessAppContext;
 
     use super::*;
+
+    #[test]
+    fn windows_fit_the_screen() {
+        assert_eq!(fit_window(None), WINDOW_SIZE);
+        assert_eq!(fit_window(Some(size(px(2560.), px(1440.)))), WINDOW_SIZE);
+        let laptop = fit_window(Some(size(px(1366.), px(768.))));
+        assert_eq!(laptop.width, WINDOW_SIZE.width);
+        assert!(laptop.height < px(768. * 0.9));
+        assert_eq!(
+            fit_window(Some(size(px(800.), px(600.)))).width,
+            MIN_WINDOW_SIZE.width
+        );
+    }
 
     /// Renders the first start to the directory in `TUUWA_SCREENSHOTS`.
     #[test]

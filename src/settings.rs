@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::language::Language;
+use crate::models::ModelChoice;
 
 /// What Tuuwa is mainly used for, which decides what guidance to show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +27,55 @@ impl Purpose {
     pub const ALL: [Self; 3] = [Self::Call, Self::Playback, Self::Room];
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the floating captions are, as a share of the size of the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaptionPlace {
+    /// The center of the captions.
+    pub x: f32,
+    /// Their lower edge in the lower half of the screen, or else their upper edge.
+    pub y: f32,
+}
+
+impl Default for CaptionPlace {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.9 }
+    }
+}
+
+/// Whether to use light or dark colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    /// Whatever the desktop uses.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    /// The next size, starting over after the largest.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The language to translate into.
     pub target: Language,
@@ -36,6 +85,17 @@ pub struct Settings {
     pub microphone: Option<String>,
     /// `None` until the user was asked.
     pub purpose: Option<Purpose>,
+    pub saves_conversations: bool,
+    pub checks_for_updates: bool,
+    /// Whether to have an entry in the application menu, and thereby an icon.
+    pub shows_in_menu: bool,
+    /// Whether to show how else short remarks could be meant.
+    pub shows_alternatives: bool,
+    pub models: ModelChoice,
+    pub appearance: Appearance,
+    pub text_size: TextSize,
+    pub caption_place: CaptionPlace,
+    pub caption_size: TextSize,
 }
 
 /// The form settings take on disk, by language code.
@@ -46,6 +106,15 @@ struct Stored {
     spoken: Option<String>,
     microphone: Option<String>,
     purpose: Option<Purpose>,
+    save_conversations: Option<bool>,
+    check_for_updates: Option<bool>,
+    show_in_menu: Option<bool>,
+    show_alternatives: Option<bool>,
+    models: ModelChoice,
+    appearance: Appearance,
+    text_size: TextSize,
+    caption_place: CaptionPlace,
+    caption_size: TextSize,
 }
 
 impl Settings {
@@ -74,6 +143,15 @@ impl Settings {
             spoken: self.spoken.map(|language| language.code().to_owned()),
             microphone: self.microphone.clone(),
             purpose: self.purpose,
+            save_conversations: Some(self.saves_conversations),
+            check_for_updates: Some(self.checks_for_updates),
+            show_in_menu: Some(self.shows_in_menu),
+            show_alternatives: Some(self.shows_alternatives),
+            models: self.models,
+            appearance: self.appearance,
+            text_size: self.text_size,
+            caption_place: self.caption_place,
+            caption_size: self.caption_size,
         };
         fs::write(path, serde_json::to_vec_pretty(&stored)?).context("could not save settings")
     }
@@ -95,6 +173,15 @@ impl From<Stored> for Settings {
             spoken: parse(stored.spoken),
             microphone: stored.microphone,
             purpose: stored.purpose,
+            saves_conversations: stored.save_conversations.unwrap_or(true),
+            checks_for_updates: stored.check_for_updates.unwrap_or(true),
+            shows_in_menu: stored.show_in_menu.unwrap_or(true),
+            shows_alternatives: stored.show_alternatives.unwrap_or(true),
+            models: stored.models,
+            appearance: stored.appearance,
+            text_size: stored.text_size,
+            caption_place: stored.caption_place,
+            caption_size: stored.caption_size,
         }
     }
 }
@@ -130,9 +217,12 @@ mod tests {
 
     #[test]
     fn settings_of_older_versions_are_understood() {
-        let stored: Stored = serde_json::from_str(r#"{"target":"ja","spoken":null}"#).unwrap();
+        let stored: Stored =
+            serde_json::from_str(r#"{"target":"ja","spoken":null,"caption_position":"top"}"#)
+                .unwrap();
         let settings = Settings::from(stored);
         assert_eq!(settings.target.code(), "ja");
         assert_eq!(settings.purpose, None);
+        assert!(settings.saves_conversations);
     }
 }

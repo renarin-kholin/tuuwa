@@ -1,0 +1,56 @@
+name: Release
+
+# Keeps a pull request open that raises the version and lists the changes since the
+# last release. Merging it publishes the release.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      is_released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+
+  package:
+    needs: prepare
+    if: needs.prepare.outputs.is_released == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+
+  publish:
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: Tuuwa-x86_64.AppImage
+      # The release is a draft until now, so nobody is offered an update that
+      # cannot be downloaded yet.
+      - run: gh release upload "$TAG" Tuuwa-x86_64.AppImage --clobber
+      - run: gh release edit "$TAG" --draft=false --latest

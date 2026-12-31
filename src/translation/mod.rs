@@ -5,20 +5,22 @@
 //! together with what was said before it.
 
 mod doubt;
+mod prompt;
 mod server;
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use async_channel::Sender;
 use tracing::{error, warn};
 
+pub use self::prompt::supports;
 use self::server::Server;
 use crate::audio::Track;
 use crate::language::Language;
-use crate::models::ModelStore;
+use crate::models::{Model, ModelChoice, ModelStore, TranslationModel};
 
 /// Pause between translations of drafts, which leaves the GPU to speech recognition.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(600);
@@ -59,10 +61,24 @@ impl Request {
     }
 }
 
+/// Something for the translation thread to do.
+pub enum Command {
+    Translate(Request),
+    /// Use another model from now on.
+    UseModel(TranslationModel),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranslationEvent {
     /// The model is loaded.
     Ready,
+    /// Another model could not be loaded, so `kept` remains in use.
+    ModelRejected {
+        kept: TranslationModel,
+        reason: String,
+    },
+    /// The model does not know the language to translate to.
+    Unsupported(Request),
     Translated {
         request: Request,
         text: String,
@@ -76,18 +92,19 @@ pub enum TranslationEvent {
     Failed(String),
 }
 
-/// Loads the model on a new thread, which then answers `requests`.
+/// Loads the model on a new thread, which then works through `commands`.
 ///
-/// The thread ends when the `requests` channel closes.
+/// The thread ends when the `commands` channel closes.
 pub fn spawn(
     models: ModelStore,
-    requests: Receiver<Request>,
+    choice: ModelChoice,
+    commands: Receiver<Command>,
     events: Sender<TranslationEvent>,
 ) -> Result<()> {
     thread::Builder::new()
         .name("translation".into())
         .spawn(move || {
-            if let Err(error) = run(&models, &requests, &events) {
+            if let Err(error) = run(models, choice.translation, &commands, &events) {
                 error!("translation failed: {error:#}");
                 // Fails only while the application is shutting down.
                 let _ = events.send_blocking(TranslationEvent::Failed(format!("{error:#}")));
@@ -98,62 +115,77 @@ pub fn spawn(
 }
 
 fn run(
-    models: &ModelStore,
-    requests: &Receiver<Request>,
+    models: ModelStore,
+    model: TranslationModel,
+    commands: &Receiver<Command>,
     events: &Sender<TranslationEvent>,
 ) -> Result<()> {
-    let mut translator = Translator::load(models)?;
-    if events.send_blocking(TranslationEvent::Ready).is_err() {
-        return Ok(());
-    }
+    // Sending fails only while the application is shutting down.
+    let emit = |event| {
+        let _ = events.send_blocking(event);
+    };
+    let mut translator = Translator::load(models, model)?;
+    emit(TranslationEvent::Ready);
     let mut queue = Queue::default();
     let mut next_draft = Instant::now();
     let mut last_draft: Option<(Request, String)> = None;
     loop {
-        for request in requests.try_iter() {
-            queue.push(request);
-        }
         let draft_delay = next_draft.saturating_duration_since(Instant::now());
-        let Some(request) = queue.next(draft_delay.is_zero()) else {
-            // Wait for the next request, but not past the time a draft is due.
-            let received = if queue.is_empty() {
-                requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                requests.recv_timeout(draft_delay)
+        let command = commands.try_recv().ok();
+        let request = match command {
+            Some(_) => None,
+            None => queue.next(draft_delay.is_zero()),
+        };
+        let Some(request) = request else {
+            let command = match command {
+                Some(command) => Ok(command),
+                None if queue.is_empty() => {
+                    commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                }
+                // Wait for something new, but not past the time a draft is due.
+                None => commands.recv_timeout(draft_delay),
             };
-            match received {
-                Ok(request) => queue.push(request),
+            match command {
+                Ok(Command::Translate(request)) => queue.push(request),
+                Ok(Command::UseModel(model)) => {
+                    let kept = translator.model;
+                    if let Err(error) = translator.use_model(model) {
+                        let reason = format!("{error:#}");
+                        translator.use_model(kept)?;
+                        emit(TranslationEvent::ModelRejected { kept, reason });
+                    }
+                    last_draft = None;
+                    emit(TranslationEvent::Ready);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             continue;
         };
+
         let text = match &last_draft {
             // The final wording is often the same as that of the last draft.
-            Some((draft, text)) if draft.asks_the_same_as(&request) => text.clone(),
+            Some((draft, text)) if draft.asks_the_same_as(&request) => Some(text.clone()),
             _ => translator.translate(&request)?,
+        };
+        let Some(text) = text else {
+            emit(TranslationEvent::Unsupported(request));
+            continue;
         };
         if matches!(request.subject, Subject::Draft(..)) {
             next_draft = Instant::now() + DRAFT_INTERVAL;
             last_draft = Some((request.clone(), text.clone()));
         }
-        let event = TranslationEvent::Translated {
+        emit(TranslationEvent::Translated {
             request: request.clone(),
             text: text.clone(),
-        };
-        if events.send_blocking(event).is_err() {
-            return Ok(());
-        }
+        });
         // The user has the translation already, so this delays nothing but the next.
-        if let Some(alternative) = translator.alternative(&request, &text)?
-            && events
-                .send_blocking(TranslationEvent::Ambiguous {
-                    request,
-                    alternative,
-                })
-                .is_err()
-        {
-            return Ok(());
+        if let Some(alternative) = translator.alternative(&request, &text)? {
+            emit(TranslationEvent::Ambiguous {
+                request,
+                alternative,
+            });
         }
     }
 }
@@ -213,19 +245,49 @@ impl Queue {
 /// The loaded translation model.
 pub struct Translator {
     models: ModelStore,
-    server: Server,
+    model: TranslationModel,
+    /// `None` only while switching to another model.
+    server: Option<Server>,
 }
 
 impl Translator {
-    pub fn load(models: &ModelStore) -> Result<Self> {
-        Ok(Self {
-            models: models.clone(),
-            server: Server::start(&models.llama_server(), &models.translation())?,
-        })
+    pub fn load(models: ModelStore, model: TranslationModel) -> Result<Self> {
+        let mut translator = Self {
+            models,
+            model,
+            server: None,
+        };
+        translator.use_model(model)?;
+        Ok(translator)
     }
 
-    pub fn translate(&mut self, request: &Request) -> Result<String> {
-        self.ask(prompt(request))
+    fn use_model(&mut self, model: TranslationModel) -> Result<()> {
+        // There may not be enough memory for both, so unload the last one first.
+        self.server = None;
+        let path = self.models.path(Model::Translation(model));
+        self.server = Some(Server::start(&self.models.llama_server(), &path)?);
+        self.model = model;
+        Ok(())
+    }
+
+    /// Returns `None` if the model does not know the language to translate to.
+    pub fn translate(&mut self, request: &Request) -> Result<Option<String>> {
+        let Some(prompt) = prompt::prompt(self.model, request) else {
+            return Ok(None);
+        };
+        let answer = match &self.server {
+            Some(server) => server.complete(&prompt),
+            None => Err(anyhow!("it is not running")),
+        };
+        let answer = answer.or_else(|error| {
+            warn!("restarting the translation model: {error:#}");
+            self.use_model(self.model)?;
+            let server = self.server.as_ref().context("it did not start")?;
+            server.complete(&prompt)
+        })?;
+        Ok(Some(
+            answer.split_whitespace().collect::<Vec<_>>().join(" "),
+        ))
     }
 
     /// Finds a different way to understand a finished sentence, if there is one.
@@ -239,41 +301,8 @@ impl Translator {
             ..request.clone()
         };
         let alternative = self.translate(&without_context)?;
-        Ok(doubt::differs(text, &alternative).then_some(alternative))
+        Ok(alternative.filter(|alternative| doubt::differs(text, alternative)))
     }
-
-    fn ask(&mut self, prompt: Option<String>) -> Result<String> {
-        let prompt = prompt.context("this language cannot be translated to")?;
-        let answer = self.server.complete(&prompt).or_else(|error| {
-            warn!("restarting the translation model: {error:#}");
-            self.server = Server::start(&self.models.llama_server(), &self.models.translation())?;
-            self.server.complete(&prompt)
-        })?;
-        Ok(answer.split_whitespace().collect::<Vec<_>>().join(" "))
-    }
-}
-
-/// Phrases a request the way the model was trained to understand it.
-fn prompt(request: &Request) -> Option<String> {
-    let language = request.to.translation_name()?;
-    let text = &request.text;
-    if request.context.is_empty() {
-        return Some(format!(
-            "Translate the following text into {language}. Note that you should only output the \
-             translated result without any additional explanation:\n\n{text}"
-        ));
-    }
-    let context: Vec<_> = request
-        .context
-        .iter()
-        .map(|line| format!("{}: {}", line.speaker, line.text))
-        .collect();
-    let context = context.join("\n");
-    Some(format!(
-        "[Background Information]\n{context}\n\nPlease translate the following text into \
-         {language}, taking the provided background information into consideration.\n\n\
-         [Source Text]\n{text}"
-    ))
 }
 
 #[cfg(test)]
@@ -293,20 +322,6 @@ mod tests {
 
     fn next(queue: &mut Queue, is_draft_due: bool) -> Option<Subject> {
         queue.next(is_draft_due).map(|request| request.subject)
-    }
-
-    #[test]
-    fn prompts_contain_the_conversation() {
-        let mut request = request(Subject::Sentence(1), "de");
-        assert!(!prompt(&request).unwrap().contains("Background"));
-        request.context.push(Line {
-            speaker: "Ada".into(),
-            text: "Hi!".into(),
-        });
-        let prompt = prompt(&request).unwrap();
-        assert!(prompt.contains("Ada: Hi!"));
-        assert!(prompt.contains("into German"));
-        assert!(prompt.ends_with("Hello"));
     }
 
     #[test]
