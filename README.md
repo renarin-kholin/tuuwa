@@ -1,10 +1,8 @@
 <div align="center">
 
-<img src="assets/icon.svg" alt="Tuuwa emblem" width="112">
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
-  <img src="assets/wordmark.svg" alt="Tuuwa" width="260">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo.svg" alt="Tuuwa" width="360">
 </picture>
 
 **Live transcription, speaker identification and translation, entirely on your computer.**
