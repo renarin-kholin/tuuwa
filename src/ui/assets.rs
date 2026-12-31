@@ -1,0 +1,49 @@
+//! Icons and logos embedded in the binary.
+
+use std::borrow::Cow;
+
+use gpui_kit::assets::{Assets as ComponentAssets, icon_assets};
+use gpui_kit::{AssetSource, Result, SharedString};
+
+pub const WORDMARK: &str = "brand/wordmark.svg";
+pub const EMBLEM: &str = "brand/emblem.svg";
+
+// Lucide icons used in addition to those the components bring along.
+icon_assets!(
+    Icons,
+    [
+        AppWindow, ArrowDown, ArrowRight, AudioLines, Copy, Download, Languages, Mic, Play, Square,
+        Trash, Volume2, X,
+    ]
+);
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            WORDMARK => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../assets/wordmark.svg"
+            )))),
+            EMBLEM => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../assets/emblem.svg"
+            )))),
+            _ => match Icons.load(path)? {
+                Some(icon) => Ok(Some(icon)),
+                None => ComponentAssets.load(path),
+            },
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = ComponentAssets.list(path)?;
+        paths.extend(Icons.list(path)?);
+        paths.extend(
+            [WORDMARK, EMBLEM]
+                .into_iter()
+                .filter(|brand| brand.starts_with(path))
+                .map(SharedString::from),
+        );
+        Ok(paths)
+    }
+}

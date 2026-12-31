@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tuuwa
+Comment=Live transcription and translation
+Exec=tuuwa
+Icon=tuuwa
+Categories=AudioVideo;Audio;Utility;
+StartupWMClass=tuuwa
