@@ -21,6 +21,8 @@ runs:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Restore the libraries of sherpa-onnx
       shell: bash
-      # Its build script stores them where the cache does not include them. Cargo
-      # would not run it again by itself, and then not find them.
-      run: cargo clean --release --locked --package sherpa-onnx-sys
+      # Its build script downloads them to a folder of its own. The cache empties that
+      # folder but keeps it, so that the script takes the libraries for present.
+      run: |
+        rm -rf "${CARGO_TARGET_DIR:-target}/sherpa-onnx-prebuilt"
+        cargo clean --release --locked --package sherpa-onnx-sys
