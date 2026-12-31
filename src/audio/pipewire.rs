@@ -20,12 +20,12 @@ use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::pod::{Object, Pod, Value, serialize::PodSerializer};
 use tracing::{debug, error, warn};
 
-use super::{AudioEvent, AudioSource, SAMPLE_RATE, Samples, SourceId, SourceKind};
+use super::{AudioEvent, AudioSource, Chunk, SAMPLE_RATE, SourceId, SourceKind, Track};
 
 enum Command {
     Start {
-        source: SourceId,
-        sink: Sender<Samples>,
+        sources: Vec<(Track, SourceId)>,
+        sink: Sender<Chunk>,
     },
     Stop,
     Quit,
@@ -57,9 +57,9 @@ impl AudioService {
         })
     }
 
-    /// Captures `source` into `sink`, replacing any earlier capture.
-    pub fn start(&self, source: SourceId, sink: Sender<Samples>) {
-        self.send(Command::Start { source, sink });
+    /// Captures `sources` into `sink`, replacing any earlier capture.
+    pub fn start(&self, sources: Vec<(Track, SourceId)>, sink: Sender<Chunk>) {
+        self.send(Command::Start { sources, sink });
     }
 
     /// Stops capturing and drops the sink, which ends the speech pipeline.
@@ -145,8 +145,8 @@ fn run(commands: pw::channel::Receiver<Command>, events: Sender<AudioEvent>) -> 
         let main_loop = main_loop.downgrade();
         let state = Rc::clone(&state);
         move |command| match command {
-            Command::Start { source, sink } => state.borrow_mut().start(source, sink),
-            Command::Stop => state.borrow_mut().capture = None,
+            Command::Start { sources, sink } => state.borrow_mut().start(sources, &sink),
+            Command::Stop => state.borrow_mut().captures.clear(),
             Command::Quit => {
                 if let Some(main_loop) = main_loop.upgrade() {
                     main_loop.quit();
@@ -174,8 +174,9 @@ struct WatchedNode {
 }
 
 struct Capture {
+    track: Track,
     source: AudioSource,
-    sink: Sender<Samples>,
+    sink: Sender<Chunk>,
     stream: Option<CaptureStream>,
 }
 
@@ -190,7 +191,7 @@ struct State {
     events: Sender<AudioEvent>,
     nodes: HashMap<u32, WatchedNode>,
     published: Vec<AudioSource>,
-    capture: Option<Capture>,
+    captures: Vec<Capture>,
 }
 
 impl State {
@@ -200,7 +201,7 @@ impl State {
             events,
             nodes: HashMap::new(),
             published: Vec::new(),
-            capture: None,
+            captures: Vec::new(),
         }
     }
 
@@ -235,7 +236,7 @@ impl State {
         };
         node.source = Some(source.clone());
         self.publish();
-        self.resume(source);
+        self.resume(&source);
     }
 
     fn remove(&mut self, id: u32) {
@@ -244,56 +245,62 @@ impl State {
         };
         self.publish();
 
-        let Some(capture) = &mut self.capture else {
-            return;
-        };
-        if node
-            .source
-            .is_some_and(|source| source.id == capture.source.id)
-        {
+        let lost = node.source.map(|source| source.id);
+        for index in 0..self.captures.len() {
+            let capture = &mut self.captures[index];
+            if Some(capture.source.id) != lost {
+                continue;
+            }
             debug!("lost {}", capture.source.name);
             capture.stream = None;
-            emit(&self.events, AudioEvent::SourceLost);
-            if let Some(successor) = self.successor() {
-                self.resume(successor);
+            emit(&self.events, AudioEvent::SourceLost(capture.track));
+            let successor = self
+                .published
+                .iter()
+                .find(|source| source.is_successor_of(&capture.source))
+                .cloned();
+            if let Some(successor) = successor {
+                self.resume(&successor);
             }
         }
     }
 
-    fn successor(&self) -> Option<AudioSource> {
-        let lost = &self.capture.as_ref()?.source;
-        self.published
-            .iter()
-            .find(|source| source.is_successor_of(lost))
-            .cloned()
-    }
-
-    /// Continues an interrupted capture if `source` is what it was waiting for.
-    fn resume(&mut self, source: AudioSource) {
-        if let Some(capture) = self
-            .capture
-            .take_if(|capture| capture.stream.is_none() && source.is_successor_of(&capture.source))
-        {
-            self.connect(source, capture.sink);
+    /// Continues interrupted captures if `source` is what they were waiting for.
+    fn resume(&mut self, source: &AudioSource) {
+        let is_waiting = |capture: &mut Capture| {
+            capture.stream.is_none() && source.is_successor_of(&capture.source)
+        };
+        let waiting: Vec<_> = self.captures.extract_if(.., is_waiting).collect();
+        for capture in waiting {
+            self.connect(capture.track, source.clone(), capture.sink);
         }
     }
 
-    fn start(&mut self, id: SourceId, sink: Sender<Samples>) {
-        self.capture = None;
-        match self.published.iter().find(|source| source.id == id) {
-            Some(source) => self.connect(source.clone(), sink),
-            None => emit(
-                &self.events,
-                AudioEvent::CaptureFailed("that audio source is no longer available".into()),
-            ),
+    fn start(&mut self, sources: Vec<(Track, SourceId)>, sink: &Sender<Chunk>) {
+        self.captures.clear();
+        for (track, id) in sources {
+            match self.published.iter().find(|source| source.id == id) {
+                Some(source) => self.connect(track, source.clone(), sink.clone()),
+                None => emit(
+                    &self.events,
+                    AudioEvent::CaptureFailed(track, "it is no longer available".into()),
+                ),
+            }
         }
     }
 
-    fn connect(&mut self, source: AudioSource, sink: Sender<Samples>) {
-        match open_stream(&self.core, &source, sink.clone(), self.events.clone()) {
+    fn connect(&mut self, track: Track, source: AudioSource, sink: Sender<Chunk>) {
+        match open_stream(
+            &self.core,
+            track,
+            &source,
+            sink.clone(),
+            self.events.clone(),
+        ) {
             Ok(stream) => {
                 debug!("listening to {} ({})", source.name, source.id);
-                self.capture = Some(Capture {
+                self.captures.push(Capture {
+                    track,
                     source,
                     sink,
                     stream: Some(stream),
@@ -301,7 +308,7 @@ impl State {
             }
             Err(error) => emit(
                 &self.events,
-                AudioEvent::CaptureFailed(format!("{error:#}")),
+                AudioEvent::CaptureFailed(track, format!("{error:#}")),
             ),
         }
     }
@@ -322,15 +329,16 @@ impl State {
     }
 
     fn shut_down(&mut self) {
-        self.capture = None;
+        self.captures.clear();
         self.nodes.clear();
     }
 }
 
 fn open_stream(
     core: &CoreRc,
+    track: Track,
     source: &AudioSource,
-    sink: Sender<Samples>,
+    sink: Sender<Chunk>,
     events: Sender<AudioEvent>,
 ) -> Result<CaptureStream> {
     let mut properties = properties! {
@@ -352,8 +360,10 @@ fn open_stream(
     let listener = stream
         .add_local_listener::<()>()
         .state_changed(move |_, (), _, state| match state {
-            StreamState::Streaming => emit(&events, AudioEvent::Capturing),
-            StreamState::Error(message) => emit(&events, AudioEvent::CaptureFailed(message)),
+            StreamState::Streaming => emit(&events, AudioEvent::Capturing(track)),
+            StreamState::Error(message) => {
+                emit(&events, AudioEvent::CaptureFailed(track, message));
+            }
             _ => {}
         })
         .process(move |stream, ()| {
@@ -371,7 +381,7 @@ fn open_stream(
                 let (samples, _) = bytes.as_chunks();
                 let samples = samples.iter().copied().map(f32::from_le_bytes).collect();
                 // Fails only while the session is shutting down.
-                let _ = sink.try_send(samples);
+                let _ = sink.try_send(Chunk { track, samples });
             }
         })
         .register()?;

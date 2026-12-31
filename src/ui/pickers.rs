@@ -10,6 +10,7 @@ use crate::audio::{AudioSource, SourceId, SourceKind};
 use crate::language::Language;
 
 pub type SourceItems = SearchableVec<SelectGroup<SourceItem>>;
+pub type MicrophoneItems = SearchableVec<MicrophoneItem>;
 pub type LanguageItems<T> = SearchableVec<LanguageItem<T>>;
 
 /// An audio source to listen to.
@@ -98,6 +99,37 @@ fn kind_icon(kind: SourceKind) -> IconName {
         SourceKind::Microphone => IconName::Mic,
         SourceKind::Output => IconName::Volume2,
     }
+}
+
+/// One of the user's microphones by name, or `None` to leave out their voice.
+#[derive(Clone)]
+pub struct MicrophoneItem(Option<String>);
+
+impl SelectItem for MicrophoneItem {
+    type Value = Option<String>;
+
+    fn title(&self) -> SharedString {
+        match &self.0 {
+            Some(name) => name.clone().into(),
+            None => "Not included".into(),
+        }
+    }
+
+    fn value(&self) -> &Option<String> {
+        &self.0
+    }
+}
+
+pub fn microphone_items(sources: &[AudioSource]) -> MicrophoneItems {
+    let names = sources
+        .iter()
+        .filter(|source| source.kind == SourceKind::Microphone)
+        .map(|source| MicrophoneItem(Some(source.name.clone())));
+    SearchableVec::new(
+        std::iter::once(MicrophoneItem(None))
+            .chain(names)
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// A language, or a special entry such as automatic detection.

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tracing::info;
@@ -22,7 +23,9 @@ struct ModelFile {
 
 const WHISPER: &str = "whisper-large-v3-turbo-q5_0.bin";
 const VOICE_ACTIVITY: &str = "silero-vad.onnx";
-const SPEAKER: &str = "speaker-embedding.onnx";
+/// The model that tells speakers apart, and its archive.
+const SPEAKERS: &str = "sherpa-onnx-nemotron-3-diarization-int8-2026-12-21";
+const SPEAKERS_ARCHIVE: &str = "sherpa-onnx-nemotron-3-diarization-int8.tar.bz2";
 const TRANSLATION: &str = "hy-mt3-7b-q4_k_m.gguf";
 /// The llama.cpp release that runs the translation model, and its archive.
 const LLAMA: &str = "llama-b13870";
@@ -42,10 +45,10 @@ static FILES: &[ModelFile] = &[
         sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
     },
     ModelFile {
-        path: SPEAKER,
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
-        size: 28_281_165,
-        sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+        path: SPEAKERS_ARCHIVE,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-nemotron-3-diarization-int8-2026-12-21.tar.bz2",
+        size: 67_813_246,
+        sha256: "cbc655c4bead88b20d4b229b84db6084631a1699170d3c8c5ea38bfa3e5ccf53",
     },
     ModelFile {
         path: LLAMA_ARCHIVE,
@@ -91,8 +94,10 @@ impl ModelStore {
         self.root.join(VOICE_ACTIVITY)
     }
 
-    pub fn speaker(&self) -> PathBuf {
-        self.root.join(SPEAKER)
+    pub fn speakers(&self) -> PathBuf {
+        self.root
+            .join(SPEAKERS)
+            .join("nemotron-3-diarization.int8.onnx")
     }
 
     pub fn translation(&self) -> PathBuf {
@@ -107,7 +112,7 @@ impl ModelStore {
     /// Whether everything is in place. Files only get their final name once their
     /// checksum was verified, so checking the size is enough here.
     pub fn is_complete(&self) -> bool {
-        self.missing_size() == 0 && self.llama_server().exists()
+        self.missing_size() == 0 && self.llama_server().exists() && self.speakers().exists()
     }
 
     /// The number of bytes that still need to be downloaded.
@@ -146,20 +151,27 @@ impl ModelStore {
             progress(completed);
         }
         if !self.llama_server().exists() {
-            self.unpack_llama().context("could not unpack llama.cpp")?;
+            let archive = File::open(self.root.join(LLAMA_ARCHIVE))?;
+            self.unpack(GzDecoder::new(archive), LLAMA)?;
+        }
+        if !self.speakers().exists() {
+            let archive = File::open(self.root.join(SPEAKERS_ARCHIVE))?;
+            self.unpack(BzDecoder::new(archive), SPEAKERS)?;
         }
         Ok(())
     }
 
-    fn unpack_llama(&self) -> Result<()> {
+    /// Unpacks an archive that contains a single `directory`.
+    fn unpack(&self, archive: impl Read, directory: &str) -> Result<()> {
         // Unpack elsewhere first, so that an interruption leaves nothing half done.
         let temporary = self.root.join("unpacking");
         if temporary.exists() {
             fs::remove_dir_all(&temporary)?;
         }
-        let archive = File::open(self.root.join(LLAMA_ARCHIVE))?;
-        tar::Archive::new(GzDecoder::new(archive)).unpack(&temporary)?;
-        fs::rename(temporary.join(LLAMA), self.root.join(LLAMA))?;
+        tar::Archive::new(archive)
+            .unpack(&temporary)
+            .with_context(|| format!("could not unpack {directory}"))?;
+        fs::rename(temporary.join(directory), self.root.join(directory))?;
         fs::remove_dir_all(&temporary)?;
         Ok(())
     }
@@ -355,19 +367,19 @@ mod tests {
     #[test]
     fn llama_is_unpacked_ready_to_run() {
         let store = TemporaryStore::new("unpack");
-        let archive = File::create(store.0.root.join(LLAMA_ARCHIVE)).unwrap();
-        let mut builder = tar::Builder::new(GzEncoder::new(archive, Compression::fast()));
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         let mut header = tar::Header::new_gnu();
         header.set_size(CONTENT.len() as u64);
         header.set_mode(0o755);
         builder
             .append_data(&mut header, format!("{LLAMA}/llama-server"), CONTENT)
             .unwrap();
-        builder.into_inner().unwrap().finish().unwrap();
+        let archive = builder.into_inner().unwrap().finish().unwrap();
         // Left behind by an earlier attempt that was interrupted.
         fs::create_dir_all(store.0.root.join("unpacking").join(LLAMA)).unwrap();
 
-        store.0.unpack_llama().unwrap();
+        let archive = GzDecoder::new(archive.as_slice());
+        store.0.unpack(archive, LLAMA).unwrap();
         let mode = fs::metadata(store.0.llama_server()).unwrap().permissions();
         assert_eq!(mode.mode() & 0o111, 0o111);
         assert!(!store.0.root.join("unpacking").exists());

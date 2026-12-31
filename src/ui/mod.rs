@@ -1,6 +1,7 @@
 //! The application window.
 
 mod assets;
+mod guide;
 mod pickers;
 mod setup;
 mod workspace;
@@ -13,6 +14,7 @@ pub use self::assets::Assets;
 use self::setup::{ModelsReady, Setup};
 use self::workspace::Workspace;
 use crate::models::ModelStore;
+use crate::settings::Settings;
 
 const APP_ID: &str = "tuuwa";
 
@@ -37,7 +39,7 @@ pub fn run(models: ModelStore) {
 fn window_options() -> WindowOptions {
     WindowOptions {
         app_id: Some(APP_ID.into()),
-        window_min_size: Some(size(px(720.), px(420.))),
+        window_min_size: Some(size(px(840.), px(480.))),
         ..TitleBar::window_options()
     }
 }
@@ -63,7 +65,7 @@ impl Tuuwa {
         let screen = if models.is_complete() {
             Screen::Workspace(cx.new(|cx| Workspace::new(models, window, cx)))
         } else {
-            let setup = cx.new(|_| Setup::new(models.clone()));
+            let setup = cx.new(|cx| Setup::new(models.clone(), Settings::load(), window, cx));
             subscriptions.push(cx.subscribe_in(
                 &setup,
                 window,
@@ -170,9 +172,20 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.capture_screenshot(window.into())
-            .unwrap()
-            .save(format!("{directory}/setup.png"))
-            .unwrap();
+        for state in ["questions", "update"] {
+            window
+                .update(&mut cx, |this, _, cx| {
+                    let Screen::Setup(setup) = &this.screen else {
+                        panic!("the models are missing");
+                    };
+                    setup.update(cx, |setup, cx| setup.pretend(state == "questions", cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(format!("{directory}/setup-{state}.png"))
+                .unwrap();
+        }
     }
 }

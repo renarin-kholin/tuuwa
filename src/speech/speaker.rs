@@ -1,166 +1,231 @@
-//! Telling speakers apart by the sound of their voice.
+//! Finding out who said a sentence.
+//!
+//! Speakers are detected on a thread of their own, which lags about a second
+//! behind the audio. A sentence therefore gets its speaker as soon as possible,
+//! and a correction once everything was heard.
 
+use std::ops::Range;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 use anyhow::{Context as _, Result};
-use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
+use tracing::error;
 
+use super::diarizer::{Activity, Diarizer, FRAME, MAX_SPEAKERS};
 use crate::audio::SAMPLE_RATE;
 
-/// Similarity above which two voices count as the same speaker. Measured on
-/// recorded conversations: the same voice scores 0.75 or more, others up to 0.57.
-const SAME_SPEAKER: f32 = 0.6;
-/// Similarity below which two voices are clearly different. In between, short
-/// remarks go to the closest speaker, as their similarity varies a lot.
-const DIFFERENT_SPEAKER: f32 = 0.4;
-/// Speech needed before an unmistakably different voice adds a new speaker.
-const RELIABLE_SECONDS: f32 = 1.5;
-/// Speech needed before a somewhat different voice adds a new speaker.
-const CONCLUSIVE_SECONDS: f32 = 4.;
-
-/// A speaker within a session, numbered in order of appearance from zero.
+/// Someone taking part in the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SpeakerId(pub usize);
-
-/// Turns speech into a vector that is characteristic of the voice.
-pub struct VoiceEncoder(SpeakerEmbeddingExtractor);
-
-impl VoiceEncoder {
-    pub fn load(model: &Path) -> Result<Self> {
-        SpeakerEmbeddingExtractor::create(&SpeakerEmbeddingExtractorConfig {
-            model: Some(model.to_string_lossy().into_owned()),
-            num_threads: 2,
-            ..Default::default()
-        })
-        .map(Self)
-        .context("could not load the speaker model")
-    }
-
-    /// Returns `None` if `samples` are too short to say anything about the voice.
-    pub fn encode(&self, samples: &[f32]) -> Option<Vec<f32>> {
-        let stream = self.0.create_stream()?;
-        stream.accept_waveform(SAMPLE_RATE as i32, samples);
-        stream.input_finished();
-        self.0
-            .is_ready(&stream)
-            .then(|| self.0.compute(&stream))
-            .flatten()
-            .and_then(normalized)
-    }
+pub enum Speaker {
+    /// The person using the application, heard through their own microphone.
+    User,
+    /// Someone else, numbered in order of appearance from zero.
+    Other(usize),
 }
 
-/// Assigns voices to speakers, adding speakers as new voices appear.
-#[derive(Default)]
+enum Command {
+    /// Begins a session, which is what the results that follow belong to.
+    Start {
+        session: u64,
+        forget_speakers: bool,
+    },
+    Audio(Vec<f32>),
+    /// Asks for the results of all remaining audio.
+    Finish,
+}
+
+enum Report {
+    Heard { session: u64, frames: Vec<Activity> },
+    Finished { session: u64 },
+}
+
+/// Listens to the conversation in the background to know who speaks when.
 pub struct SpeakerTracker {
-    speakers: Vec<Voice>,
+    commands: Sender<Command>,
+    reports: Receiver<Report>,
+    session: u64,
+    /// Who was active in each frame of the session.
+    frames: Vec<Activity>,
+    /// The number given to each of the speakers the model tells apart.
+    numbers: [Option<usize>; MAX_SPEAKERS],
+    /// For how many frames each of them was heard, over all sessions.
+    heard: [usize; MAX_SPEAKERS],
 }
 
-struct Voice {
-    /// Duration-weighted sum of the speaker's embeddings. Only its direction matters.
-    sum: Vec<f32>,
-}
+/// One of the speakers the model tells apart, who may turn out to be mere noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Voice(usize);
+
+/// Speech after which a voice counts as a speaker. Noise is sometimes mistaken for
+/// a new voice, but only for a moment.
+const MIN_HEARD: usize = 2 * SAMPLE_RATE as usize / FRAME;
 
 impl SpeakerTracker {
-    /// Finds who a normalized `embedding` of `seconds` of speech belongs to.
-    ///
-    /// Returns `None` if the remark is too short to attribute with confidence.
-    pub fn identify(&mut self, embedding: &[f32], seconds: f32) -> Option<SpeakerId> {
-        let closest = self
-            .speakers
-            .iter()
-            .map(|speaker| speaker.similarity(embedding))
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b));
-        let is_reliable = seconds >= RELIABLE_SECONDS;
-
-        match closest {
-            Some((index, similarity)) if similarity >= SAME_SPEAKER => {
-                if is_reliable {
-                    self.speakers[index].learn(embedding, seconds);
+    pub fn load(model: &Path) -> Result<Self> {
+        let diarizer = Diarizer::load(model)?;
+        let (commands, command_queue) = mpsc::channel();
+        let (report_sender, reports) = mpsc::channel();
+        thread::Builder::new()
+            .name("speakers".into())
+            .spawn(move || {
+                if let Err(error) = run(diarizer, &command_queue, &report_sender) {
+                    // Sentences then remain without a speaker.
+                    error!("speaker detection failed: {error:#}");
                 }
-                Some(SpeakerId(index))
-            }
-            Some((index, similarity))
-                if similarity >= DIFFERENT_SPEAKER && seconds < CONCLUSIVE_SECONDS =>
-            {
-                Some(SpeakerId(index))
-            }
-            _ if is_reliable => Some(self.add(embedding, seconds)),
-            _ => None,
+            })
+            .context("could not start the speaker thread")?;
+        Ok(Self {
+            commands,
+            reports,
+            session: 0,
+            frames: Vec::new(),
+            numbers: [None; MAX_SPEAKERS],
+            heard: [0; MAX_SPEAKERS],
+        })
+    }
+
+    pub fn start(&mut self, forget_speakers: bool) {
+        self.session += 1;
+        self.frames.clear();
+        if forget_speakers {
+            self.numbers = [None; MAX_SPEAKERS];
+            self.heard = [0; MAX_SPEAKERS];
+        }
+        self.send(Command::Start {
+            session: self.session,
+            forget_speakers,
+        });
+    }
+
+    pub fn push(&self, samples: &[f32]) {
+        self.send(Command::Audio(samples.to_vec()));
+    }
+
+    /// Takes in what was found out since the last call.
+    pub fn poll(&mut self) {
+        while let Ok(report) = self.reports.try_recv() {
+            self.accept(report);
         }
     }
 
-    fn add(&mut self, embedding: &[f32], seconds: f32) -> SpeakerId {
-        let mut voice = Voice {
-            sum: vec![0.; embedding.len()],
-        };
-        voice.learn(embedding, seconds);
-        self.speakers.push(voice);
-        SpeakerId(self.speakers.len() - 1)
-    }
-}
-
-impl Voice {
-    fn similarity(&self, embedding: &[f32]) -> f32 {
-        dot(&self.sum, embedding) / dot(&self.sum, &self.sum).sqrt()
-    }
-
-    fn learn(&mut self, embedding: &[f32], seconds: f32) {
-        for (sum, value) in self.sum.iter_mut().zip(embedding) {
-            *sum += value * seconds;
+    /// Waits until everything pushed in this session was heard.
+    pub fn finish(&mut self) {
+        self.send(Command::Finish);
+        while let Ok(report) = self.reports.recv() {
+            if self.accept(report) {
+                return;
+            }
         }
     }
-}
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-
-fn normalized(mut vector: Vec<f32>) -> Option<Vec<f32>> {
-    let length = dot(&vector, &vector).sqrt();
-    if !length.is_normal() {
-        return None;
+    /// Whether the audio up to sample `end` was heard.
+    pub fn has_heard(&self, end: usize) -> bool {
+        end.div_ceil(FRAME) <= self.frames.len()
     }
-    vector.iter_mut().for_each(|value| *value /= length);
-    Some(vector)
+
+    /// Whose voice was heard during `samples`, judging by what is known so far.
+    pub fn voice(&self, samples: Range<usize>) -> Option<Voice> {
+        most_active(&self.frames, samples).map(Voice)
+    }
+
+    /// Who a voice belongs to, or `None` if it was not heard for long enough yet.
+    pub fn speaker(&mut self, Voice(slot): Voice) -> Option<Speaker> {
+        if self.numbers[slot].is_none() && self.heard[slot] >= MIN_HEARD {
+            self.numbers[slot] = Some(self.numbers.iter().flatten().count());
+        }
+        self.numbers[slot].map(Speaker::Other)
+    }
+
+    fn accept(&mut self, report: Report) -> bool {
+        match report {
+            Report::Heard { session, frames } if session == self.session => {
+                for (slot, heard) in self.heard.iter_mut().enumerate() {
+                    *heard += frames.iter().filter(|frame| frame[slot] > 0.5).count();
+                }
+                self.frames.extend(frames);
+                false
+            }
+            Report::Heard { .. } => false,
+            Report::Finished { session } => session == self.session,
+        }
+    }
+
+    fn send(&self, command: Command) {
+        // Fails only if speaker detection did, which was reported already.
+        let _ = self.commands.send(command);
+    }
+}
+
+fn run(
+    mut diarizer: Diarizer,
+    commands: &Receiver<Command>,
+    reports: &Sender<Report>,
+) -> Result<()> {
+    let mut session = 0;
+    while let Ok(command) = commands.recv() {
+        let is_end = matches!(command, Command::Finish);
+        match command {
+            Command::Start {
+                session: next,
+                forget_speakers,
+            } => {
+                session = next;
+                diarizer.restart();
+                if forget_speakers {
+                    diarizer.forget_speakers();
+                }
+            }
+            Command::Audio(samples) => diarizer.push(&samples),
+            Command::Finish => {}
+        }
+        while let Some(frames) = diarizer.advance(is_end)? {
+            if reports.send(Report::Heard { session, frames }).is_err() {
+                return Ok(());
+            }
+        }
+        if is_end && reports.send(Report::Finished { session }).is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Finds who of the speakers was most active during `samples`.
+fn most_active(frames: &[Activity], samples: Range<usize>) -> Option<usize> {
+    /// Average activity below which it is unclear whether anyone spoke.
+    const MIN_ACTIVITY: f32 = 0.2;
+    let end = samples.end.div_ceil(FRAME).min(frames.len());
+    let frames = frames.get(samples.start / FRAME..end)?;
+    let (slot, total) = (0..MAX_SPEAKERS)
+        .map(|slot| (slot, frames.iter().map(|frame| frame[slot]).sum::<f32>()))
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    (total > MIN_ACTIVITY * frames.len() as f32).then_some(slot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALICE: [f32; 3] = [1., 0., 0.];
-    const BOB: [f32; 3] = [0., 1., 0.];
-    /// Resembles Alice, but not closely.
-    const MAYBE_ALICE: [f32; 3] = [0.5, 0., 0.866];
-
-    #[test]
-    fn voices_keep_their_number() {
-        let mut tracker = SpeakerTracker::default();
-        assert_eq!(tracker.identify(&ALICE, 2.), Some(SpeakerId(0)));
-        assert_eq!(tracker.identify(&BOB, 2.), Some(SpeakerId(1)));
-        assert_eq!(tracker.identify(&[0.9, 0.436, 0.], 2.), Some(SpeakerId(0)));
+    fn active(slots: &[usize]) -> Activity {
+        std::array::from_fn(|slot| if slots.contains(&slot) { 0.9 } else { 0. })
     }
 
     #[test]
-    fn short_remarks_never_add_speakers() {
-        let mut tracker = SpeakerTracker::default();
-        assert_eq!(tracker.identify(&ALICE, 0.5), None);
-        tracker.identify(&ALICE, 2.);
-        assert_eq!(tracker.identify(&BOB, 0.5), None);
-        assert_eq!(tracker.identify(&MAYBE_ALICE, 0.5), Some(SpeakerId(0)));
+    fn the_most_active_speaker_said_it() {
+        let mut frames = vec![active(&[2]); 30];
+        // Someone interrupts briefly.
+        frames.extend(vec![active(&[2, 5]); 10]);
+        frames.extend(vec![active(&[5]); 40]);
+        assert_eq!(most_active(&frames, 0..40 * FRAME), Some(2));
+        assert_eq!(most_active(&frames, 40 * FRAME..80 * FRAME), Some(5));
     }
 
     #[test]
-    fn similar_voices_need_more_evidence() {
-        let mut tracker = SpeakerTracker::default();
-        tracker.identify(&ALICE, 2.);
-        assert_eq!(tracker.identify(&MAYBE_ALICE, 2.), Some(SpeakerId(0)));
-        assert_eq!(tracker.identify(&MAYBE_ALICE, 10.), Some(SpeakerId(1)));
-    }
-
-    #[test]
-    fn silence_has_no_voice() {
-        assert_eq!(normalized(vec![0., 0.]), None);
+    fn silence_and_the_future_belong_to_nobody() {
+        let frames = vec![active(&[]); 20];
+        assert_eq!(most_active(&frames, 0..20 * FRAME), None);
+        assert_eq!(most_active(&frames, 30 * FRAME..40 * FRAME), None);
+        assert_eq!(most_active(&frames, 20 * FRAME..25 * FRAME), None);
     }
 }

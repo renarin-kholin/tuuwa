@@ -129,11 +129,12 @@ impl Recognizer {
     /// Determines the language spoken in up to 30 seconds of audio.
     ///
     /// Speech that could be either is more likely in one of the `expected` languages.
+    /// Also returns how probable the language is, judging by the audio alone.
     pub fn detect_language(
         &mut self,
         samples: &[f32],
         expected: &[&'static str],
-    ) -> Result<&'static str> {
+    ) -> Result<(&'static str, f32)> {
         let audio = padded(samples, &mut self.padded);
         self.state.pcm_to_mel(audio, THREADS as usize)?;
         let (_, probabilities) = self.state.lang_detect(0, THREADS as usize)?;
@@ -143,10 +144,10 @@ impl Recognizer {
                 let language = whisper_rs::get_lang_str(id)?;
                 let is_expected = expected.contains(&language);
                 let weight = if is_expected { EXPECTED_WEIGHT } else { 1. };
-                Some((language, probability * weight))
+                Some((language, probability, probability * weight))
             })
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(language, _)| language)
+            .max_by(|(.., a), (.., b)| a.total_cmp(b))
+            .map(|(language, probability, _)| (language, probability))
             .context("the speech model does not know any languages")
     }
 

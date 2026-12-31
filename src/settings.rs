@@ -9,12 +9,33 @@ use tracing::warn;
 
 use crate::language::Language;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What Tuuwa is mainly used for, which decides what guidance to show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    /// A call or meeting the user takes part in.
+    #[default]
+    Call,
+    /// A video, stream or anything else that is only listened to.
+    Playback,
+    /// People in the same room.
+    Room,
+}
+
+impl Purpose {
+    pub const ALL: [Self; 3] = [Self::Call, Self::Playback, Self::Room];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// The language to translate into.
     pub target: Language,
     /// The language being spoken, or `None` to detect it.
     pub spoken: Option<Language>,
+    /// The name of the user's microphone, or `None` to leave out their voice.
+    pub microphone: Option<String>,
+    /// `None` until the user was asked.
+    pub purpose: Option<Purpose>,
 }
 
 /// The form settings take on disk, by language code.
@@ -23,6 +44,8 @@ pub struct Settings {
 struct Stored {
     target: Option<String>,
     spoken: Option<String>,
+    microphone: Option<String>,
+    purpose: Option<Purpose>,
 }
 
 impl Settings {
@@ -41,7 +64,7 @@ impl Settings {
         Self::from(stored)
     }
 
-    pub fn save(self) -> Result<()> {
+    pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
@@ -49,6 +72,8 @@ impl Settings {
         let stored = Stored {
             target: Some(self.target.code().to_owned()),
             spoken: self.spoken.map(|language| language.code().to_owned()),
+            microphone: self.microphone.clone(),
+            purpose: self.purpose,
         };
         fs::write(path, serde_json::to_vec_pretty(&stored)?).context("could not save settings")
     }
@@ -68,6 +93,8 @@ impl From<Stored> for Settings {
                 .filter(|language| language.translation_name().is_some())
                 .unwrap_or_else(system_language),
             spoken: parse(stored.spoken),
+            microphone: stored.microphone,
+            purpose: stored.purpose,
         }
     }
 }
@@ -95,8 +122,17 @@ mod tests {
         let settings = Settings::from(Stored {
             target: Some("de".into()),
             spoken: Some("klingon".into()),
+            ..Stored::default()
         });
         assert_eq!(settings.target.code(), "de");
         assert_eq!(settings.spoken, None);
+    }
+
+    #[test]
+    fn settings_of_older_versions_are_understood() {
+        let stored: Stored = serde_json::from_str(r#"{"target":"ja","spoken":null}"#).unwrap();
+        let settings = Settings::from(stored);
+        assert_eq!(settings.target.code(), "ja");
+        assert_eq!(settings.purpose, None);
     }
 }

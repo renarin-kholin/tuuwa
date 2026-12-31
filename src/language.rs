@@ -59,6 +59,42 @@ impl Language {
     }
 }
 
+/// Whether a character belongs to a script that does not put spaces between
+/// sentences: Chinese, Japanese, Thai, Lao, Burmese or Khmer.
+pub fn is_unspaced(char: char) -> bool {
+    matches!(char,
+        '\u{3000}'..='\u{30FF}'
+        | '\u{3400}'..='\u{9FFF}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{0E00}'..='\u{0EFF}'
+        | '\u{1000}'..='\u{109F}'
+        | '\u{1780}'..='\u{17FF}')
+}
+
+/// Whether `text` contains words that someone who reads `language` could not read,
+/// judging by the script.
+///
+/// People switch languages within a sentence, which recognition only gives one
+/// language. This finds the clear cases: Asian scripts for readers of the Latin
+/// alphabet, and mostly Latin text for readers of Japanese, Chinese or Korean.
+pub fn has_foreign_words(text: &str, language: Language) -> bool {
+    /// Single characters may be names or symbols.
+    const MIN_ASIAN_LETTERS: usize = 2;
+    let is_asian = |char: char| {
+        is_unspaced(char) && char.is_alphabetic() || matches!(char, '\u{AC00}'..='\u{D7AF}')
+    };
+    let asian = text.chars().filter(|char| is_asian(*char)).count();
+    let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+    match language.code {
+        // Latin words are common in these languages, whole sentences are not.
+        "ja" | "zh" | "yue" | "ko" => {
+            asian == 0 && text.split_whitespace().count() > 2 && latin > 0
+        }
+        "th" | "lo" | "my" | "km" => false,
+        _ => asian >= MIN_ASIAN_LETTERS,
+    }
+}
+
 static ALL: &[Language] = &[
     Language::new("af", "Afrikaans"),
     Language::new("sq", "Albanian"),
@@ -179,6 +215,19 @@ mod tests {
     #[test]
     fn languages_are_sorted_for_display() {
         assert!(ALL.is_sorted_by_key(|language| language.name));
+    }
+
+    #[test]
+    fn mixed_sentences_are_noticed() {
+        let (en, ja) = (
+            Language::from_code("en").unwrap(),
+            Language::from_code("ja").unwrap(),
+        );
+        assert!(has_foreign_words("Let's go to the 居酒屋 tonight", en));
+        assert!(!has_foreign_words("Let's go to the pub tonight", en));
+        assert!(has_foreign_words("I think that is a good idea", ja));
+        assert!(!has_foreign_words("そのPull Requestはmergeした?", ja));
+        assert!(!has_foreign_words("OK, thanks", ja));
     }
 
     #[test]

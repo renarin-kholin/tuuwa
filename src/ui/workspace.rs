@@ -10,9 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, FollowMode, FontWeight, Hsla, ListAlignment,
@@ -20,16 +19,17 @@ use gpui_kit::{
 };
 use tracing::{error, warn};
 
-use super::large_emblem;
+use super::guide;
 use super::pickers::{
-    LanguageItems, SourceItems, source_items, spoken_languages, target_languages,
+    LanguageItems, MicrophoneItems, SourceItems, microphone_items, source_items, spoken_languages,
+    target_languages,
 };
-use crate::audio::{AudioEvent, AudioService, AudioSource, SourceId};
+use crate::audio::{AudioEvent, AudioService, AudioSource, SourceId, SourceKind, Track};
 use crate::language::Language;
 use crate::models::ModelStore;
-use crate::settings::Settings;
-use crate::speech::{self, Session, SpeakerId, SpeechEvent};
-use crate::transcript::{Transcript, Translation, format_time};
+use crate::settings::{Purpose, Settings};
+use crate::speech::{self, Session, Speaker, SpeechEvent};
+use crate::transcript::{Draft, Transcript, Translation, format_time};
 use crate::translation::{self, Request, TranslationEvent};
 
 pub struct Workspace {
@@ -53,6 +53,7 @@ pub struct Workspace {
     renaming: Option<Renaming>,
 
     source_select: Entity<SelectState<SourceItems>>,
+    microphone_select: Entity<SelectState<MicrophoneItems>>,
     spoken_select: Entity<SelectState<LanguageItems<Option<Language>>>>,
     target_select: Entity<SelectState<LanguageItems<Language>>>,
     _subscriptions: Vec<Subscription>,
@@ -69,7 +70,7 @@ enum Listening {
 }
 
 struct Renaming {
-    speaker: SpeakerId,
+    speaker: Speaker,
     /// The row whose label was clicked.
     row: usize,
     input: Entity<InputState>,
@@ -115,6 +116,12 @@ impl Workspace {
     ) -> Self {
         let source_select =
             cx.new(|cx| SelectState::new(source_items(&[]), None, window, cx).searchable(true));
+        let microphone_select = cx.new(|cx| {
+            let items = microphone_items(&[]);
+            let mut state = SelectState::new(items, None, window, cx);
+            state.set_selected_value(&settings.microphone, window, cx);
+            state
+        });
         let spoken_select = cx.new(|cx| {
             let mut state = SelectState::new(spoken_languages(), None, window, cx).searchable(true);
             state.set_selected_value(&settings.spoken, window, cx);
@@ -129,6 +136,10 @@ impl Workspace {
             cx.subscribe(&source_select, |this, _, event, cx| {
                 let SelectEvent::Confirm(source) = event;
                 this.select_source(*source, cx);
+            }),
+            cx.subscribe(&microphone_select, |this, _, event, cx| {
+                let SelectEvent::Confirm(name) = event;
+                this.select_microphone(name.clone().flatten(), cx);
             }),
             cx.subscribe(&spoken_select, |this, _, event, cx| {
                 let SelectEvent::Confirm(language) = event;
@@ -148,6 +159,7 @@ impl Workspace {
             audio: None,
             sessions,
             requests,
+            transcript: Transcript::new(settings.target),
             settings,
             sources: Vec::new(),
             source: None,
@@ -156,11 +168,11 @@ impl Workspace {
             translation_ready: false,
             forget_speakers: false,
             problem: None,
-            transcript: Transcript::new(settings.target),
             started: None,
             rows,
             renaming: None,
             source_select,
+            microphone_select,
             spoken_select,
             target_select,
             _subscriptions: subscriptions,
@@ -191,16 +203,19 @@ impl Workspace {
     fn on_audio_event(&mut self, event: AudioEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             AudioEvent::SourcesChanged(sources) => self.update_sources(sources, window, cx),
-            AudioEvent::Capturing if self.listening != Listening::Stopped => {
+            AudioEvent::Capturing(Track::Conversation) if self.listening != Listening::Stopped => {
                 self.listening = Listening::Active;
             }
-            AudioEvent::SourceLost if self.listening != Listening::Stopped => {
+            AudioEvent::SourceLost(Track::Conversation) if self.listening != Listening::Stopped => {
                 self.listening = Listening::Waiting;
             }
-            AudioEvent::Capturing | AudioEvent::SourceLost => {}
-            AudioEvent::CaptureFailed(message) => {
+            AudioEvent::Capturing(_) | AudioEvent::SourceLost(_) => {}
+            AudioEvent::CaptureFailed(Track::Conversation, message) => {
                 self.stop();
                 self.problem = Some(format!("Could not listen to this source: {message}").into());
+            }
+            AudioEvent::CaptureFailed(Track::User, message) => {
+                self.problem = Some(format!("Could not use your microphone: {message}").into());
             }
             AudioEvent::Disconnected(message) => {
                 self.stop();
@@ -240,17 +255,42 @@ impl Workspace {
                 None => select.set_selected_index(None, window, cx),
             }
         });
+        self.microphone_select.update(cx, |select, cx| {
+            select.set_items(microphone_items(&self.sources), window, cx);
+            select.set_selected_value(&self.settings.microphone, window, cx);
+        });
+    }
+
+    /// The user's microphone, if it is wanted and connected.
+    fn microphone(&self) -> Option<&AudioSource> {
+        let name = self.settings.microphone.as_ref()?;
+        let microphone = self
+            .sources
+            .iter()
+            .find(|source| source.kind == SourceKind::Microphone && source.name == *name)?;
+        // It must not be heard twice.
+        let is_followed = self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.id == microphone.id);
+        (!is_followed).then_some(microphone)
     }
 
     fn on_speech_event(&mut self, event: SpeechEvent, _: &mut Window, _: &mut Context<Self>) {
         match event {
             SpeechEvent::Ready => self.speech_ready = true,
-            SpeechEvent::Draft { text, language } => {
-                let request = self.transcript.set_draft(text, language);
+            SpeechEvent::Draft {
+                track,
+                text,
+                language,
+            } => {
+                let request = self.transcript.set_draft(track, text, language);
                 self.request_translations(request);
                 self.refresh_rows(self.transcript.entries().len());
             }
             SpeechEvent::Sentence {
+                id,
+                track,
                 text,
                 language,
                 speaker,
@@ -259,9 +299,15 @@ impl Workspace {
                     .started
                     .map(|started| started.elapsed())
                     .unwrap_or_default();
-                let request = self.transcript.push(text, language, speaker, at);
+                let request = self.transcript.push(id, track, text, language, speaker, at);
                 self.request_translations(request);
                 self.refresh_rows(self.transcript.entries().len() - 1);
+            }
+            SpeechEvent::SpeakerChanged { id, speaker } => {
+                if self.transcript.set_speaker(id, speaker) {
+                    // The label of the sentence after it may change as well.
+                    self.refresh_rows(0);
+                }
             }
             SpeechEvent::Failed(message) => {
                 self.stop();
@@ -280,6 +326,14 @@ impl Workspace {
             TranslationEvent::Ready => self.translation_ready = true,
             TranslationEvent::Translated { request, text } => {
                 if let Some(row) = self.transcript.translated(&request, text) {
+                    self.rows.remeasure_items(row..row + 1);
+                }
+            }
+            TranslationEvent::Ambiguous {
+                request,
+                alternative,
+            } => {
+                if let Some(row) = self.transcript.doubted(&request, alternative) {
                     self.rows.remeasure_items(row..row + 1);
                 }
             }
@@ -312,7 +366,7 @@ impl Workspace {
     }
 
     fn row_count(&self) -> usize {
-        self.transcript.entries().len() + usize::from(self.transcript.draft().is_some())
+        self.transcript.entries().len() + self.transcript.drafts().len()
     }
 
     fn select_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
@@ -320,6 +374,21 @@ impl Workspace {
         if self.listening != Listening::Stopped {
             self.start();
         }
+        cx.notify();
+    }
+
+    fn select_microphone(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.settings.microphone = name;
+        self.save_settings();
+        if self.listening != Listening::Stopped {
+            self.start();
+        }
+        cx.notify();
+    }
+
+    fn select_purpose(&mut self, purpose: Purpose, cx: &mut Context<Self>) {
+        self.settings.purpose = Some(purpose);
+        self.save_settings();
         cx.notify();
     }
 
@@ -364,7 +433,12 @@ impl Workspace {
             return;
         }
         // Replacing the capture closes the previous session's channel.
-        audio.start(source.id, sink);
+        let mut sources = vec![(Track::Conversation, source.id)];
+        sources.extend(
+            self.microphone()
+                .map(|microphone| (Track::User, microphone.id)),
+        );
+        audio.start(sources, sink);
         self.listening = Listening::Connecting;
         self.started.get_or_insert_with(Instant::now);
     }
@@ -389,7 +463,7 @@ impl Workspace {
 
     fn start_renaming(
         &mut self,
-        speaker: SpeakerId,
+        speaker: Speaker,
         row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -435,6 +509,11 @@ impl Workspace {
             .accessibility_label("Listen to")
             .menu_width(px(420.))
             .into_any_element();
+        let microphone = Select::new(&self.microphone_select)
+            .placeholder("Not included")
+            .accessibility_label("Your microphone")
+            .menu_width(px(320.))
+            .into_any_element();
         let spoken = Select::new(&self.spoken_select)
             .search_placeholder("Search")
             .accessibility_label("Spoken language")
@@ -452,8 +531,9 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(field("Listen to", source).flex_1())
-            .child(field("Spoken", spoken).w(px(160.)))
-            .child(field("Translate to", target).w(px(160.)))
+            .child(field("Your voice", microphone).w(px(170.)))
+            .child(field("Spoken", spoken).w(px(140.)))
+            .child(field("Translate to", target).w(px(140.)))
             .child(if is_stopped {
                 Button::new("start")
                     .primary()
@@ -542,41 +622,33 @@ impl Workspace {
     }
 
     fn render_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, hint): (&str, String) = match (self.listening, &self.source) {
-            (Listening::Stopped, None) => (
-                "What do you want to follow?",
-                "Choose an app, a microphone or everything playing on a device. \
-                 Apps appear in the list once they play sound."
-                    .into(),
-            ),
-            (Listening::Stopped, Some(source)) => {
-                ("Ready", format!("Press Start to follow {}.", source.name))
-            }
-            _ => (
-                "Listening",
-                "Sentences appear here as soon as someone speaks.".into(),
-            ),
+        let purpose = self.settings.purpose.unwrap_or_default();
+        let progress = guide::Progress {
+            source: self.source.as_ref().map(|source| source.name.clone()),
+            has_microphone: self.microphone().is_some(),
+            is_listening: self.listening != Listening::Stopped,
         };
+        let this = cx.entity();
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .gap_3()
-            .child(large_emblem(cx))
-            .child(div().text_lg().font_semibold().child(title.to_owned()))
-            .child(
-                div()
-                    .max_w(px(400.))
-                    .text_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
-            )
+            .gap_6()
+            .p_4()
+            .child(guide::purposes(purpose, cx, move |purpose, cx| {
+                this.update(cx, |this, cx| this.select_purpose(purpose, cx));
+            }))
+            .child(guide::checklist(purpose, &progress, cx))
     }
 
     fn render_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        match self.transcript.entries().get(row) {
-            Some(_) => self.render_entry(row, cx).into_any_element(),
-            None => self.render_draft(cx).into_any_element(),
+        let sentences = self.transcript.entries().len();
+        if row < sentences {
+            return self.render_entry(row, cx).into_any_element();
+        }
+        match self.transcript.drafts().get(row - sentences) {
+            Some(draft) => render_draft(draft, cx).into_any_element(),
+            None => div().into_any_element(),
         }
     }
 
@@ -584,58 +656,45 @@ impl Workspace {
         let entries = self.transcript.entries();
         let entry = &entries[row];
         // Consecutive sentences of one speaker share a label.
-        let is_continuation = row
-            .checked_sub(1)
-            .is_some_and(|previous| entries[previous].speaker == entry.speaker);
+        let is_continuation = row.checked_sub(1).is_some_and(|previous| {
+            let resolve =
+                |speaker: Option<Speaker>| speaker.map(|speaker| self.transcript.resolve(speaker));
+            resolve(entries[previous].speaker) == resolve(entry.speaker)
+        });
+        let speaker = entry
+            .speaker
+            .map(|speaker| self.transcript.resolve(speaker));
         let details = match entry.language {
             Some(language) => format!("{}  {}", format_time(entry.at), language.name()),
             None => format_time(entry.at),
         };
-        let translation = match &entry.translation {
-            Translation::Done(text) => Some(text.clone()),
-            Translation::Pending => Some("…".to_owned()),
-            Translation::NotNeeded | Translation::Unavailable => None,
+        let (translation, alternative) = match &entry.translation {
+            Translation::Done { text, alternative } => (Some(text.clone()), alternative.clone()),
+            Translation::Pending => (Some("…".to_owned()), None),
+            Translation::NotNeeded | Translation::Unavailable => (None, None),
         };
         let label = (!is_continuation).then(|| {
-            v_flex()
-                .child(self.render_speaker(row, entry.speaker, cx))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(details),
-                )
+            v_flex().child(self.render_speaker(row, speaker, cx)).child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(details),
+            )
         });
         row_layout(
             label,
-            speaker_color(entry.speaker, cx),
-            render_text(entry.text.clone(), translation, cx),
+            speaker_color(speaker, cx),
+            v_flex()
+                .child(render_text(entry.text.clone(), translation, cx))
+                .children(alternative.map(|text| render_alternative(row, &text, cx))),
         )
         .when(!is_continuation, |this| this.pt_4())
-    }
-
-    fn render_draft(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (text, translation) = self
-            .transcript
-            .draft()
-            .map(|draft| (draft.text.clone(), draft.translation.clone()))
-            .unwrap_or_default();
-        let muted = cx.theme().muted_foreground;
-        let label = h_flex()
-            .gap_2()
-            .text_sm()
-            .text_color(muted)
-            .child(Spinner::new().xsmall().color(muted))
-            .child("Speaking");
-        row_layout(Some(label), muted, render_text(text, translation, cx))
-            .pt_4()
-            .opacity(0.75)
     }
 
     fn render_speaker(
         &self,
         row: usize,
-        speaker: Option<SpeakerId>,
+        speaker: Option<Speaker>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(renaming) = &self.renaming
@@ -659,7 +718,8 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|style| style.underline())
                 .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new("Rename").build(window, cx)
+                    Tooltip::new("Rename. Two speakers with the same name become one.")
+                        .build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.start_renaming(speaker, row, window, cx);
@@ -774,6 +834,8 @@ fn row_layout(
     text: impl IntoElement,
 ) -> gpui_kit::Div {
     h_flex()
+        // Without a definite width, long sentences would not wrap.
+        .w_full()
         .items_stretch()
         .gap_3()
         .px_4()
@@ -781,6 +843,46 @@ fn row_layout(
         .child(div().w(px(132.)).flex_shrink_0().children(label))
         .child(div().w(px(2.)).flex_shrink_0().rounded_full().bg(color))
         .child(div().flex_1().min_w_0().child(text))
+}
+
+fn render_draft(draft: &Draft, cx: &App) -> impl IntoElement + use<> {
+    let muted = cx.theme().muted_foreground;
+    let label = h_flex()
+        .gap_2()
+        .text_sm()
+        .text_color(muted)
+        .child(Spinner::new().xsmall().color(muted))
+        .child(match draft.track {
+            Track::Conversation => "Speaking",
+            Track::User => "You",
+        });
+    let text = render_text(draft.text.clone(), draft.translation.clone(), cx);
+    row_layout(Some(label), muted, text).pt_4().opacity(0.75)
+}
+
+/// Warns that a remark depends on context, and says how else it could be meant.
+fn render_alternative(row: usize, text: &str, cx: &App) -> impl IntoElement + use<> {
+    const EXPLANATION: &str = "Short remarks like this one depend on the context, \
+                               so the translation may be wrong.";
+    h_flex()
+        .id(("alternative", row))
+        .gap_1()
+        .text_sm()
+        .text_color(cx.theme().warning)
+        .items_start()
+        .child(
+            Icon::new(IconName::CircleQuestionMark)
+                .xsmall()
+                .flex_shrink_0()
+                .mt_1(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(format!("Could also mean: {text}")),
+        )
+        .tooltip(|window, cx| Tooltip::new(EXPLANATION).build(window, cx))
 }
 
 /// Shows text with its translation below. Whichever the user can read stands out.
@@ -800,12 +902,13 @@ fn render_text(text: String, translation: Option<String>, cx: &App) -> impl Into
 }
 
 /// Picks a distinct color for each speaker, however many there are.
-fn speaker_color(speaker: Option<SpeakerId>, cx: &App) -> Hsla {
+fn speaker_color(speaker: Option<Speaker>, cx: &App) -> Hsla {
     /// Steps by this fraction of the color wheel never come close to each other.
     const GOLDEN_RATIO: f32 = 0.618_034;
     const FIRST_HUE: f32 = 0.6;
     match speaker {
-        Some(SpeakerId(index)) => {
+        Some(Speaker::User) => cx.theme().foreground,
+        Some(Speaker::Other(index)) => {
             let hue = (FIRST_HUE + index as f32 * GOLDEN_RATIO).fract();
             let lightness = if cx.theme().is_dark() { 0.7 } else { 0.4 };
             hsla(hue, 0.65, lightness, 1.)
@@ -817,6 +920,7 @@ fn speaker_color(speaker: Option<SpeakerId>, cx: &App) -> Hsla {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use gpui_kit::component::{Theme, ThemeMode};
@@ -828,7 +932,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::audio::SourceKind;
+    use crate::speech::SentenceId;
     use crate::translation::Subject;
     use crate::ui::Assets;
 
@@ -840,16 +944,27 @@ mod tests {
         Settings {
             target: language("en"),
             spoken: None,
+            microphone: None,
+            purpose: None,
         }
     }
 
     fn sentence(text: &str, code: &str, speaker: usize) -> SpeechEvent {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         SpeechEvent::Sentence {
+            id: SentenceId(NEXT.fetch_add(1, Ordering::Relaxed)),
+            track: Track::Conversation,
             text: text.into(),
             language: Some(language(code)),
-            speaker: Some(SpeakerId(speaker)),
+            speaker: Some(match speaker {
+                USER => Speaker::User,
+                index => Speaker::Other(index),
+            }),
         }
     }
+
+    /// Stands for the user in test conversations.
+    const USER: usize = usize::MAX;
 
     #[gpui_kit::test]
     fn sentences_are_shown_and_translated(cx: &mut TestAppContext) {
@@ -863,6 +978,7 @@ mod tests {
             .update(cx, |this, window, cx| {
                 this.on_speech_event(
                     SpeechEvent::Draft {
+                        track: Track::Conversation,
                         text: "Guten".into(),
                         language: Some(language("de")),
                     },
@@ -877,7 +993,10 @@ mod tests {
             .unwrap();
 
         // The English sentence needs no translation.
-        assert_eq!(request_queue.try_recv().unwrap().subject, Subject::Draft(0));
+        assert_eq!(
+            request_queue.try_recv().unwrap().subject,
+            Subject::Draft(Track::Conversation, 0)
+        );
         let request = request_queue.try_recv().unwrap();
         assert_eq!(request.subject, Subject::Sentence(0));
         assert!(request_queue.try_recv().is_err());
@@ -891,7 +1010,10 @@ mod tests {
                 this.on_translation_event(event, window, cx);
                 assert_eq!(
                     this.transcript.entries()[0].translation,
-                    Translation::Done("Good day.".into())
+                    Translation::Done {
+                        text: "Good day.".into(),
+                        alternative: None
+                    }
                 );
                 this.clear();
                 assert_eq!(this.rows.item_count(), 0);
@@ -943,6 +1065,8 @@ mod tests {
             capture(&mut cx, "empty");
             update(&mut cx, window, converse);
             capture(&mut cx, "conversation");
+            update(&mut cx, window, talk_at_length);
+            capture(&mut cx, "long");
             cx.update_window(window, |_, window, cx| {
                 let position = point(px(200.), px(85.));
                 let button = MouseButton::Left;
@@ -1029,6 +1153,7 @@ mod tests {
             source(4, SourceKind::Output, "Headphones", None),
         ];
         this.source = sources.first().cloned();
+        this.settings.microphone = Some("Desk microphone".into());
         this.on_audio_event(AudioEvent::SourcesChanged(sources), window, cx);
         this.speech_ready = true;
         this.translation_ready = true;
@@ -1063,10 +1188,11 @@ mod tests {
                 "辞めないといいけど。",
                 "I hope he doesn't quit.",
             ),
-            (79, 2, "en", "Give him some time.", ""),
+            (79, USER, "en", "Should I have a word with him?", ""),
+            (82, 1, "ja", "結構です。", "No, thank you."),
             (
                 85,
-                3,
+                2,
                 "de",
                 "Alles hat ein Ende, nur die Wurst hat zwei.",
                 "Everything has an end, except the sausage, which has two.",
@@ -1079,7 +1205,22 @@ mod tests {
                 translate(this, Subject::Sentence(position), translation, window, cx);
             }
         }
+        let doubtful = Request {
+            track: Track::Conversation,
+            subject: Subject::Sentence(5),
+            text: String::new(),
+            context: Vec::new(),
+            to: language("en"),
+            generation: 0,
+        };
+        let alternative = "That's fine.".into();
+        let event = TranslationEvent::Ambiguous {
+            request: doubtful,
+            alternative,
+        };
+        this.on_translation_event(event, window, cx);
         let draft = SpeechEvent::Draft {
+            track: Track::Conversation,
             text: "No te preocupes, ya lo tengo".into(),
             language: Some(language("es")),
         };
@@ -1087,11 +1228,39 @@ mod tests {
         let position = this.transcript.entries().len();
         translate(
             this,
-            Subject::Draft(position),
+            Subject::Draft(Track::Conversation, position as u64),
             "Don't worry, I've got it",
             window,
             cx,
         );
+    }
+
+    /// Adds sentences that need several lines, both finished and as a draft.
+    fn talk_at_length(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        const TEXT: &str = "This was eight dollars, and somehow that includes the parts and the \
+                            chip inside, the research and development, the certification costs \
+                            and the middlemen involved in getting it from the factory to me.";
+        let position = this.transcript.entries().len();
+        this.on_speech_event(sentence(TEXT, "de", 0), window, cx);
+        translate(this, Subject::Sentence(position), TEXT, window, cx);
+        let event = TranslationEvent::Ambiguous {
+            request: Request {
+                track: Track::Conversation,
+                subject: Subject::Sentence(position),
+                text: String::new(),
+                context: Vec::new(),
+                to: language("en"),
+                generation: 0,
+            },
+            alternative: TEXT.into(),
+        };
+        this.on_translation_event(event, window, cx);
+        let draft = SpeechEvent::Draft {
+            track: Track::Conversation,
+            text: TEXT.into(),
+            language: Some(language("en")),
+        };
+        this.on_speech_event(draft, window, cx);
     }
 
     fn translate(
@@ -1102,6 +1271,7 @@ mod tests {
         cx: &mut Context<Workspace>,
     ) {
         let request = Request {
+            track: Track::Conversation,
             subject,
             text: String::new(),
             context: Vec::new(),

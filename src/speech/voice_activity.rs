@@ -76,6 +76,8 @@ pub struct Segmenter<D> {
     pending: VecDeque<f32>,
     /// While nobody speaks, the most recent audio. Otherwise, the utterance so far.
     audio: Vec<f32>,
+    /// Samples since the start of the stream that came before `audio`.
+    position: usize,
     is_speaking: bool,
 }
 
@@ -85,6 +87,7 @@ impl<D: DetectVoice> Segmenter<D> {
             detector,
             pending: VecDeque::new(),
             audio: Vec::new(),
+            position: 0,
             is_speaking: false,
         }
     }
@@ -105,6 +108,7 @@ impl<D: DetectVoice> Segmenter<D> {
                 (false, false) => {
                     let excess = self.audio.len().saturating_sub(LEAD_IN);
                     self.audio.drain(..excess);
+                    self.position += excess;
                     None
                 }
                 (true, true) => None,
@@ -121,6 +125,11 @@ impl<D: DetectVoice> Segmenter<D> {
         self.is_speaking
     }
 
+    /// Where the utterance starts, in samples since the start of the stream.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
     /// The utterance so far.
     pub fn utterance(&self) -> &[f32] {
         &self.audio
@@ -129,6 +138,7 @@ impl<D: DetectVoice> Segmenter<D> {
     /// Removes and returns the first `count` samples of the utterance.
     pub fn take(&mut self, count: usize) -> Vec<f32> {
         let rest = self.audio.split_off(count.min(self.audio.len()));
+        self.position += self.audio.len();
         std::mem::replace(&mut self.audio, rest)
     }
 
@@ -136,6 +146,7 @@ impl<D: DetectVoice> Segmenter<D> {
         self.detector.reset();
         self.pending.clear();
         self.audio.clear();
+        self.position = 0;
         self.is_speaking = false;
     }
 }
@@ -167,7 +178,9 @@ mod tests {
         assert_eq!(segmenter.advance(), Some(Boundary::Ended));
         assert!(!segmenter.is_speaking());
 
+        let position = segmenter.position();
         let utterance = segmenter.take(usize::MAX);
+        assert_eq!(segmenter.position(), position + utterance.len());
         assert_eq!(utterance[0], 0.);
         assert_eq!(
             utterance.iter().filter(|sample| **sample == 1.).count(),

@@ -1,11 +1,12 @@
 //! The conversation so far: who said what, and what it means.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::language::Language;
-use crate::speech::SpeakerId;
+use crate::audio::Track;
+use crate::language::{Language, has_foreign_words};
+use crate::speech::{SentenceId, Speaker};
 use crate::translation::{Line, Request, Subject};
 
 /// Fewest and most sentences a translation takes into account. The window moves in
@@ -21,14 +22,21 @@ pub enum Translation {
     /// The spoken language is unknown or not supported by the translator.
     Unavailable,
     Pending,
-    Done(String),
+    Done {
+        text: String,
+        /// What the sentence would mean without its context, if that is something
+        /// else. The translation is then more likely to be wrong.
+        alternative: Option<String>,
+    },
 }
 
 /// A finished sentence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    /// `None` if the sentence was too short to recognize the voice.
-    pub speaker: Option<SpeakerId>,
+    id: SentenceId,
+    track: Track,
+    /// `None` if it is not clear who said it.
+    pub speaker: Option<Speaker>,
     pub language: Option<Language>,
     pub text: String,
     pub translation: Translation,
@@ -39,6 +47,7 @@ pub struct Entry {
 /// The sentence being spoken right now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
+    pub track: Track,
     pub language: Option<Language>,
     pub text: String,
     /// Lags behind the text, as each translation starts from the latest draft.
@@ -49,8 +58,13 @@ pub struct Draft {
 pub struct Transcript {
     target: Language,
     entries: Vec<Entry>,
-    draft: Option<Draft>,
-    names: HashMap<SpeakerId, String>,
+    /// At most one for each track.
+    drafts: Vec<Draft>,
+    /// Counts drafts, so that late translations of finished ones can be told apart.
+    turns: HashMap<Track, u64>,
+    names: HashMap<Speaker, String>,
+    /// Speakers that turned out to be someone else.
+    merged: HashMap<Speaker, Speaker>,
     generation: u64,
 }
 
@@ -59,8 +73,10 @@ impl Transcript {
         Self {
             target,
             entries: Vec::new(),
-            draft: None,
+            drafts: Vec::new(),
+            turns: HashMap::new(),
             names: HashMap::new(),
+            merged: HashMap::new(),
             generation: 0,
         }
     }
@@ -73,65 +89,94 @@ impl Transcript {
         &self.entries
     }
 
-    pub fn draft(&self) -> Option<&Draft> {
-        self.draft.as_ref()
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.draft.is_none()
+        self.entries.is_empty() && self.drafts.is_empty()
     }
 
-    /// The number of different speakers heard.
+    /// The number of different people heard.
     pub fn speaker_count(&self) -> usize {
-        self.entries
+        let speakers: HashSet<_> = self
+            .entries
             .iter()
             .filter_map(|entry| entry.speaker)
-            .max()
-            .map_or(0, |SpeakerId(index)| index + 1)
+            .map(|speaker| self.resolve(speaker))
+            .collect();
+        speakers.len()
     }
 
     /// Adds a finished sentence. The returned request, if any, will translate it.
     #[must_use]
     pub fn push(
         &mut self,
+        id: SentenceId,
+        track: Track,
         text: String,
         language: Option<Language>,
-        speaker: Option<SpeakerId>,
+        speaker: Option<Speaker>,
         at: Duration,
     ) -> Option<Request> {
-        let position = self.entries.len();
-        let request = self.request(Subject::Sentence(position), &text, language);
+        let subject = Subject::Sentence(self.entries.len());
+        let request = self.request(track, subject, &text, language);
         self.entries.push(Entry {
+            id,
+            track,
             speaker,
             language,
+            translation: self.initial_translation(&text, language),
             text,
-            translation: self.initial_translation(language),
             at,
         });
-        self.draft = None;
+        self.end_draft(track);
         request
     }
 
-    /// Replaces the sentence being spoken. Empty text means there is none.
+    /// Replaces the sentence being spoken on `track`. Empty text means there is none.
     #[must_use]
-    pub fn set_draft(&mut self, text: String, language: Option<Language>) -> Option<Request> {
+    pub fn set_draft(
+        &mut self,
+        track: Track,
+        text: String,
+        language: Option<Language>,
+    ) -> Option<Request> {
         if text.is_empty() {
-            self.draft = None;
+            self.end_draft(track);
             return None;
         }
-        let request = self.request(Subject::Draft(self.entries.len()), &text, language);
-        // Keep showing the previous translation until there is a better one.
-        let translation = self
-            .draft
-            .take()
-            .and_then(|draft| draft.translation)
-            .filter(|_| request.is_some());
-        self.draft = Some(Draft {
-            language,
-            text,
-            translation,
-        });
+        let turn = self.turns.get(&track).copied().unwrap_or_default();
+        let request = self.request(track, Subject::Draft(track, turn), &text, language);
+        match self.drafts.iter_mut().find(|draft| draft.track == track) {
+            Some(draft) => {
+                draft.text = text;
+                draft.language = language;
+                // Keep showing the previous translation until there is a better one.
+                if request.is_none() {
+                    draft.translation = None;
+                }
+            }
+            None => self.drafts.push(Draft {
+                track,
+                language,
+                text,
+                translation: None,
+            }),
+        }
         request
+    }
+
+    fn end_draft(&mut self, track: Track) {
+        self.drafts.retain(|draft| draft.track != track);
+        *self.turns.entry(track).or_default() += 1;
+    }
+
+    /// Corrects who said a sentence. Returns whether it is part of the transcript.
+    pub fn set_speaker(&mut self, id: SentenceId, speaker: Option<Speaker>) -> bool {
+        // It is one of the latest sentences, so look from the end.
+        let entry = self.entries.iter_mut().rev().find(|entry| entry.id == id);
+        entry.map(|entry| entry.speaker = speaker).is_some()
     }
 
     /// Changes the language to translate to, returning what to translate again.
@@ -141,68 +186,120 @@ impl Transcript {
             return Vec::new();
         }
         self.target = target;
-        if let Some(draft) = &mut self.draft {
+        for draft in &mut self.drafts {
             draft.translation = None;
         }
         for index in 0..self.entries.len() {
-            self.entries[index].translation =
-                self.initial_translation(self.entries[index].language);
+            let entry = &self.entries[index];
+            self.entries[index].translation = self.initial_translation(&entry.text, entry.language);
         }
         self.entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                self.request(Subject::Sentence(index), &entry.text, entry.language)
+                let subject = Subject::Sentence(index);
+                self.request(entry.track, subject, &entry.text, entry.language)
             })
             .collect()
     }
 
     /// Stores a finished translation, unless it is outdated.
     ///
-    /// Returns the position of the changed text, counting the draft as last.
+    /// Returns the row of the changed text, with drafts coming after sentences.
     pub fn translated(&mut self, request: &Request, translation: String) -> Option<usize> {
-        if request.generation != self.generation || request.to != self.target {
+        if !self.is_current(request) {
             return None;
         }
         match request.subject {
             Subject::Sentence(position) => {
-                self.entries.get_mut(position)?.translation = Translation::Done(translation);
+                self.entries.get_mut(position)?.translation = Translation::Done {
+                    text: translation,
+                    alternative: None,
+                };
                 Some(position)
             }
-            Subject::Draft(position) if position == self.entries.len() => {
-                self.draft.as_mut()?.translation = Some(translation);
-                Some(position)
+            Subject::Draft(track, turn) => {
+                if self.turns.get(&track).copied().unwrap_or_default() != turn {
+                    return None;
+                }
+                let index = self.drafts.iter().position(|draft| draft.track == track)?;
+                self.drafts[index].translation = Some(translation);
+                Some(self.entries.len() + index)
             }
-            Subject::Draft(_) => None,
         }
+    }
+
+    /// Marks a translation as doubtful. Returns its row, unless it is outdated.
+    pub fn doubted(&mut self, request: &Request, other: String) -> Option<usize> {
+        let Subject::Sentence(position) = request.subject else {
+            return None;
+        };
+        if !self.is_current(request) {
+            return None;
+        }
+        match &mut self.entries.get_mut(position)?.translation {
+            Translation::Done { alternative, .. } => *alternative = Some(other),
+            _ => return None,
+        }
+        Some(position)
+    }
+
+    fn is_current(&self, request: &Request) -> bool {
+        request.generation == self.generation && request.to == self.target
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.draft = None;
+        self.drafts.clear();
         self.names.clear();
+        self.merged.clear();
         self.generation += 1;
     }
 
-    /// The name given to a speaker, or a numbered placeholder.
-    pub fn speaker_name(&self, speaker: Option<SpeakerId>) -> String {
-        match speaker {
-            Some(id) => self
-                .names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("Speaker {}", id.0 + 1)),
-            None => "Unknown".to_owned(),
+    /// Who a speaker really is, after merging some of them.
+    pub fn resolve(&self, speaker: Speaker) -> Speaker {
+        let mut speaker = speaker;
+        while let Some(other) = self.merged.get(&speaker) {
+            speaker = *other;
+        }
+        speaker
+    }
+
+    /// The name given to a speaker, or a placeholder.
+    pub fn speaker_name(&self, speaker: Option<Speaker>) -> String {
+        let Some(speaker) = speaker.map(|speaker| self.resolve(speaker)) else {
+            return "Unknown".to_owned();
+        };
+        match (self.names.get(&speaker), speaker) {
+            (Some(name), _) => name.clone(),
+            (None, Speaker::User) => "You".to_owned(),
+            (None, Speaker::Other(index)) => format!("Speaker {}", index + 1),
         }
     }
 
     /// Names a speaker. An empty name restores the placeholder.
-    pub fn rename_speaker(&mut self, speaker: SpeakerId, name: &str) {
+    ///
+    /// Giving someone the name of another speaker means that they are the same.
+    pub fn rename_speaker(&mut self, speaker: Speaker, name: &str) {
+        let speaker = self.resolve(speaker);
         let name = name.trim();
         if name.is_empty() {
             self.names.remove(&speaker);
-        } else {
-            self.names.insert(speaker, name.to_owned());
+            return;
+        }
+        let namesake = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.speaker)
+            .map(|other| self.resolve(other))
+            .find(|other| *other != speaker && self.speaker_name(Some(*other)) == name);
+        match namesake {
+            Some(other) => {
+                self.merged.insert(speaker, other);
+            }
+            None => {
+                self.names.insert(speaker, name.to_owned());
+            }
         }
     }
 
@@ -214,27 +311,42 @@ impl Transcript {
             let speaker = self.speaker_name(entry.speaker);
             // Writing to a string cannot fail.
             let _ = writeln!(output, "[{time}] {speaker}: {}", entry.text);
-            if let Translation::Done(translation) = &entry.translation {
-                let _ = writeln!(output, "    {translation}");
+            if let Translation::Done { text, alternative } = &entry.translation {
+                let _ = match alternative {
+                    Some(other) => writeln!(output, "    {text} (or: {other})"),
+                    None => writeln!(output, "    {text}"),
+                };
             }
         }
         output
     }
 
-    fn initial_translation(&self, language: Option<Language>) -> Translation {
+    fn initial_translation(&self, text: &str, language: Option<Language>) -> Translation {
         match language {
-            Some(language) if language == self.target => Translation::NotNeeded,
+            Some(language) if language == self.target && !has_foreign_words(text, self.target) => {
+                Translation::NotNeeded
+            }
             Some(language) if language.translation_name().is_some() => Translation::Pending,
             _ => Translation::Unavailable,
         }
     }
 
-    fn request(&self, subject: Subject, text: &str, from: Option<Language>) -> Option<Request> {
-        if self.initial_translation(from) != Translation::Pending {
+    fn request(
+        &self,
+        track: Track,
+        subject: Subject,
+        text: &str,
+        from: Option<Language>,
+    ) -> Option<Request> {
+        if self.initial_translation(text, from) != Translation::Pending {
             return None;
         }
-        let (Subject::Draft(position) | Subject::Sentence(position)) = subject;
+        let position = match subject {
+            Subject::Sentence(position) => position,
+            Subject::Draft(..) => self.entries.len(),
+        };
         Some(Request {
+            track,
             subject,
             text: text.to_owned(),
             context: self.context(position),
@@ -276,12 +388,19 @@ mod tests {
     }
 
     fn say(transcript: &mut Transcript, text: &str, code: &str) -> Option<Request> {
+        let id = SentenceId(transcript.entries().len() as u64);
         transcript.push(
+            id,
+            Track::Conversation,
             text.into(),
             Some(language(code)),
-            Some(SpeakerId(0)),
+            Some(Speaker::Other(0)),
             Duration::ZERO,
         )
+    }
+
+    fn draft(transcript: &mut Transcript, track: Track, text: &str) -> Option<Request> {
+        transcript.set_draft(track, text.into(), Some(language("de")))
     }
 
     #[test]
@@ -294,7 +413,10 @@ mod tests {
         assert_eq!(transcript.translated(&request, "Hello".into()), Some(1));
         assert_eq!(
             transcript.entries()[1].translation,
-            Translation::Done("Hello".into())
+            Translation::Done {
+                text: "Hello".into(),
+                alternative: None
+            }
         );
     }
 
@@ -317,7 +439,14 @@ mod tests {
     fn unknown_languages_cannot_be_translated() {
         let mut transcript = Transcript::new(language("en"));
         assert_eq!(
-            transcript.push("Salve".into(), None, None, Duration::ZERO),
+            transcript.push(
+                SentenceId(0),
+                Track::Conversation,
+                "Salve".into(),
+                None,
+                None,
+                Duration::ZERO
+            ),
             None
         );
         assert_eq!(
@@ -342,26 +471,74 @@ mod tests {
     #[test]
     fn draft_translations_do_not_leak_into_the_next_sentence() {
         let mut transcript = Transcript::new(language("en"));
-        let request = transcript
-            .set_draft("Guten".into(), Some(language("de")))
-            .unwrap();
+        let request = draft(&mut transcript, Track::Conversation, "Guten").unwrap();
         assert_eq!(transcript.translated(&request, "Good".into()), Some(0));
 
         let _ = say(&mut transcript, "Guten Tag.", "de");
-        let _ = transcript.set_draft("Wie".into(), Some(language("de")));
+        let _ = draft(&mut transcript, Track::Conversation, "Wie");
         assert_eq!(transcript.translated(&request, "Good".into()), None);
-        assert_eq!(transcript.draft().unwrap().translation, None);
+        assert_eq!(transcript.drafts()[0].translation, None);
     }
 
     #[test]
-    fn speakers_can_be_renamed() {
+    fn both_sides_can_speak_at_once() {
         let mut transcript = Transcript::new(language("en"));
-        let id = SpeakerId(1);
-        assert_eq!(transcript.speaker_name(Some(id)), "Speaker 2");
-        transcript.rename_speaker(id, " Ada ");
-        assert_eq!(transcript.speaker_name(Some(id)), "Ada");
-        transcript.rename_speaker(id, " ");
-        assert_eq!(transcript.speaker_name(Some(id)), "Speaker 2");
+        let _ = draft(&mut transcript, Track::User, "Ich");
+        let _ = draft(&mut transcript, Track::Conversation, "Guten");
+        assert_eq!(transcript.drafts().len(), 2);
+        let _ = say(&mut transcript, "Guten Tag.", "de");
+        assert_eq!(transcript.drafts().len(), 1);
+        assert_eq!(transcript.drafts()[0].track, Track::User);
+    }
+
+    #[test]
+    fn mixed_sentences_are_translated() {
+        let mut transcript = Transcript::new(language("en"));
+        assert!(say(&mut transcript, "Let's go to the 居酒屋 tonight.", "en").is_some());
+    }
+
+    #[test]
+    fn doubts_are_kept_with_the_translation() {
+        let mut transcript = Transcript::new(language("en"));
+        let request = say(&mut transcript, "結構です。", "ja").unwrap();
+        assert_eq!(transcript.doubted(&request, "Fine.".into()), None);
+        transcript.translated(&request, "No, thank you.".into());
+        assert_eq!(transcript.doubted(&request, "Fine.".into()), Some(0));
+        assert!(
+            transcript
+                .to_plain_text()
+                .contains("No, thank you. (or: Fine.)")
+        );
+    }
+
+    #[test]
+    fn speakers_can_be_renamed_and_corrected() {
+        let mut transcript = Transcript::new(language("en"));
+        let _ = say(&mut transcript, "Hi", "en");
+        let speaker = Speaker::Other(1);
+        assert!(transcript.set_speaker(SentenceId(0), Some(speaker)));
+        assert!(!transcript.set_speaker(SentenceId(7), None));
+        assert_eq!(transcript.speaker_name(Some(speaker)), "Speaker 2");
+        transcript.rename_speaker(speaker, " Ada ");
+        assert_eq!(transcript.speaker_name(Some(speaker)), "Ada");
+        transcript.rename_speaker(speaker, " ");
+        assert_eq!(transcript.speaker_name(Some(speaker)), "Speaker 2");
+        assert_eq!(transcript.speaker_name(Some(Speaker::User)), "You");
+    }
+
+    #[test]
+    fn speakers_with_the_same_name_are_the_same() {
+        let mut transcript = Transcript::new(language("en"));
+        for index in 0..2 {
+            let _ = say(&mut transcript, "Hi", "en");
+            transcript.set_speaker(SentenceId(index), Some(Speaker::Other(index as usize)));
+        }
+        assert_eq!(transcript.speaker_count(), 2);
+        transcript.rename_speaker(Speaker::Other(0), "Ada");
+        transcript.rename_speaker(Speaker::Other(1), "Ada");
+        assert_eq!(transcript.speaker_count(), 1);
+        transcript.rename_speaker(Speaker::Other(1), "Grace");
+        assert_eq!(transcript.speaker_name(Some(Speaker::Other(0))), "Grace");
     }
 
     #[test]
