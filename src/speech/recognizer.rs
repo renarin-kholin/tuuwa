@@ -252,11 +252,13 @@ fn padded<'a>(samples: &'a [f32], buffer: &'a mut Vec<f32>) -> &'a [f32] {
 
 /// Text in the style the transcript should have. Without it, Whisper tends to
 /// leave out punctuation in these languages, and sentences could not be told apart.
+/// The question and exclamation marks are narrow on purpose: Whisper composes wide
+/// ones from several tokens and sometimes gets them wrong.
 fn style_example(language: &str) -> &'static str {
     match language {
-        "zh" => "你好，今天天气很好。我们去公园吧？好的，走吧！",
-        "yue" => "你好，今日天氣好好。我哋去公園好唔好？好呀，走啦！",
-        "ja" => "こんにちは、今日はいい天気ですね。公園に行きましょうか？はい、行きましょう！",
+        "zh" => "你好，今天天气很好。我们去公园吧?好的，走吧!",
+        "yue" => "你好，今日天氣好好。我哋去公園好唔好?好呀，走啦!",
+        "ja" => "こんにちは、今日はいい天気ですね。公園に行きましょうか?はい、行きましょう!",
         _ => "",
     }
 }

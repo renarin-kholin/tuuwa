@@ -64,7 +64,9 @@ impl From<Stored> for Settings {
     fn from(stored: Stored) -> Self {
         let parse = |code: Option<String>| code.as_deref().and_then(Language::from_code);
         Self {
-            target: parse(stored.target).unwrap_or_else(system_language),
+            target: parse(stored.target)
+                .filter(|language| language.translation_name().is_some())
+                .unwrap_or_else(system_language),
             spoken: parse(stored.spoken),
         }
     }
@@ -79,6 +81,7 @@ fn system_language() -> Language {
                 .filter(|value| !value.is_empty())
         })
         .and_then(|locale| Language::from_locale(&locale))
+        .filter(|language| language.translation_name().is_some())
         .or_else(|| Language::from_code("en"))
         .expect("English is a supported language")
 }

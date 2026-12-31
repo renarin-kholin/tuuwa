@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tracing::info;
 
@@ -22,7 +23,10 @@ struct ModelFile {
 const WHISPER: &str = "whisper-large-v3-turbo-q5_0.bin";
 const VOICE_ACTIVITY: &str = "silero-vad.onnx";
 const SPEAKER: &str = "speaker-embedding.onnx";
-const TRANSLATION: &str = "nllb-200";
+const TRANSLATION: &str = "hy-mt3-7b-q4_k_m.gguf";
+/// The llama.cpp release that runs the translation model, and its archive.
+const LLAMA: &str = "llama-b13870";
+const LLAMA_ARCHIVE: &str = "llama-b13870.tar.gz";
 
 static FILES: &[ModelFile] = &[
     ModelFile {
@@ -44,28 +48,16 @@ static FILES: &[ModelFile] = &[
         sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
     },
     ModelFile {
-        path: "nllb-200/config.json",
-        url: "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main/config.json",
-        size: 159,
-        sha256: "0c2f6fa2057c7264d052fb4a62ba3476eeae70487acddfa8e779a53a00cbf44c",
+        path: LLAMA_ARCHIVE,
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13870/llama-b13870-bin-ubuntu-vulkan-x64.tar.gz",
+        size: 33_146_214,
+        sha256: "c5e8799cfecb7e3fa076fb75a57bf6193a3c26d29310ee4872edb5c12a35fc5e",
     },
     ModelFile {
-        path: "nllb-200/shared_vocabulary.txt",
-        url: "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main/shared_vocabulary.txt",
-        size: 2_568_098,
-        sha256: "a132a83330f45514c2476eb81d1d69b3c41762264d16ce0a7ea982e5d6c728e5",
-    },
-    ModelFile {
-        path: "nllb-200/tokenizer.json",
-        url: "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main/tokenizer.json",
-        size: 17_331_176,
-        sha256: "e316b82de11d0f951f370943b3c438311629547285129b0b81dadabd01bca665",
-    },
-    ModelFile {
-        path: "nllb-200/model.bin",
-        url: "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main/model.bin",
-        size: 622_595_991,
-        sha256: "ed1beaf75134de7505315a5223162f56acff397eff6b50638a500d3936fe707b",
+        path: TRANSLATION,
+        url: "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf",
+        size: 5_145_531_232,
+        sha256: "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
     },
 ];
 
@@ -107,15 +99,24 @@ impl ModelStore {
         self.root.join(TRANSLATION)
     }
 
-    /// Whether every file is in place. Files only get their final name once
-    /// their checksum was verified, so checking the size is enough here.
-    pub fn is_complete(&self) -> bool {
-        FILES.iter().all(|file| self.has(file))
+    /// The program that runs the translation model.
+    pub fn llama_server(&self) -> PathBuf {
+        self.root.join(LLAMA).join("llama-server")
     }
 
-    /// The size of all models together, in bytes.
-    pub fn total_size() -> u64 {
-        FILES.iter().map(|file| file.size).sum()
+    /// Whether everything is in place. Files only get their final name once their
+    /// checksum was verified, so checking the size is enough here.
+    pub fn is_complete(&self) -> bool {
+        self.missing_size() == 0 && self.llama_server().exists()
+    }
+
+    /// The number of bytes that still need to be downloaded.
+    pub fn missing_size(&self) -> u64 {
+        FILES
+            .iter()
+            .filter(|file| !self.has(file))
+            .map(|file| file.size)
+            .sum()
     }
 
     fn has(&self, file: &ModelFile) -> bool {
@@ -124,22 +125,42 @@ impl ModelStore {
 
     /// Downloads whatever is missing, continuing earlier partial downloads.
     ///
-    /// `progress` receives the number of bytes in place, out of [`Self::total_size`].
+    /// `progress` receives how many of the initially missing bytes are in place.
     /// Returns early without an error once `cancelled` is set.
     pub fn download(&self, cancelled: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        // A cancelled download may take a moment to stop. Two of them writing to
+        // the same file would corrupt it.
+        let lock = File::create(self.root.join(".lock"))?;
+        lock.lock()?;
+
         let mut completed = 0;
-        for file in FILES {
-            if !self.has(file) {
-                info!("downloading {}", file.path);
-                self.fetch(file, cancelled, |bytes| progress(completed + bytes))
-                    .with_context(|| format!("could not download {}", file.path))?;
-            }
+        for file in FILES.iter().filter(|file| !self.has(file)) {
+            info!("downloading {}", file.path);
+            self.fetch(file, cancelled, |bytes| progress(completed + bytes))
+                .with_context(|| format!("could not download {}", file.path))?;
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }
             completed += file.size;
             progress(completed);
         }
+        if !self.llama_server().exists() {
+            self.unpack_llama().context("could not unpack llama.cpp")?;
+        }
+        Ok(())
+    }
+
+    fn unpack_llama(&self) -> Result<()> {
+        // Unpack elsewhere first, so that an interruption leaves nothing half done.
+        let temporary = self.root.join("unpacking");
+        if temporary.exists() {
+            fs::remove_dir_all(&temporary)?;
+        }
+        let archive = File::open(self.root.join(LLAMA_ARCHIVE))?;
+        tar::Archive::new(GzDecoder::new(archive)).unpack(&temporary)?;
+        fs::rename(temporary.join(LLAMA), self.root.join(LLAMA))?;
+        fs::remove_dir_all(&temporary)?;
         Ok(())
     }
 
@@ -228,7 +249,11 @@ fn hash_existing(path: &Path, hasher: &mut Sha256) -> Result<u64> {
 mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::thread;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     use super::*;
 
@@ -325,6 +350,27 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("corrupt"));
         assert!(!store.0.has(&file));
         assert!(!store.0.root.join("nested/model.part").exists());
+    }
+
+    #[test]
+    fn llama_is_unpacked_ready_to_run() {
+        let store = TemporaryStore::new("unpack");
+        let archive = File::create(store.0.root.join(LLAMA_ARCHIVE)).unwrap();
+        let mut builder = tar::Builder::new(GzEncoder::new(archive, Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(CONTENT.len() as u64);
+        header.set_mode(0o755);
+        builder
+            .append_data(&mut header, format!("{LLAMA}/llama-server"), CONTENT)
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        // Left behind by an earlier attempt that was interrupted.
+        fs::create_dir_all(store.0.root.join("unpacking").join(LLAMA)).unwrap();
+
+        store.0.unpack_llama().unwrap();
+        let mode = fs::metadata(store.0.llama_server()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o111, 0o111);
+        assert!(!store.0.root.join("unpacking").exists());
     }
 
     #[test]

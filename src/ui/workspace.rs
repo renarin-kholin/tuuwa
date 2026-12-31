@@ -1,5 +1,6 @@
 //! The main screen: choosing what to listen to and reading along.
 
+use std::sync::mpsc;
 use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
@@ -35,13 +36,14 @@ pub struct Workspace {
     // `None` if PipeWire is unavailable, which `problem` then explains.
     audio: Option<AudioService>,
     sessions: Sender<Session>,
-    requests: Sender<Request>,
+    requests: mpsc::Sender<Request>,
 
     settings: Settings,
     sources: Vec<AudioSource>,
     source: Option<AudioSource>,
     listening: Listening,
-    models_ready: bool,
+    speech_ready: bool,
+    translation_ready: bool,
     forget_speakers: bool,
     problem: Option<SharedString>,
 
@@ -77,7 +79,7 @@ struct Renaming {
 impl Workspace {
     pub fn new(models: ModelStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (sessions, session_queue) = async_channel::unbounded();
-        let (requests, request_queue) = async_channel::unbounded();
+        let (requests, request_queue) = mpsc::channel();
         let (audio_events, audio_updates) = async_channel::unbounded();
         let (speech_events, speech_updates) = async_channel::unbounded();
         let (translation_events, translation_updates) = async_channel::unbounded();
@@ -106,7 +108,7 @@ impl Workspace {
     /// Creates the view without the threads that do the work.
     fn build(
         sessions: Sender<Session>,
-        requests: Sender<Request>,
+        requests: mpsc::Sender<Request>,
         settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -150,7 +152,8 @@ impl Workspace {
             sources: Vec::new(),
             source: None,
             listening: Listening::Stopped,
-            models_ready: false,
+            speech_ready: false,
+            translation_ready: false,
             forget_speakers: false,
             problem: None,
             transcript: Transcript::new(settings.target),
@@ -241,7 +244,7 @@ impl Workspace {
 
     fn on_speech_event(&mut self, event: SpeechEvent, _: &mut Window, _: &mut Context<Self>) {
         match event {
-            SpeechEvent::Ready => self.models_ready = true,
+            SpeechEvent::Ready => self.speech_ready = true,
             SpeechEvent::Draft { text, language } => {
                 let request = self.transcript.set_draft(text, language);
                 self.request_translations(request);
@@ -274,6 +277,7 @@ impl Workspace {
         _: &mut Context<Self>,
     ) {
         match event {
+            TranslationEvent::Ready => self.translation_ready = true,
             TranslationEvent::Translated { request, text } => {
                 if let Some(row) = self.transcript.translated(&request, text) {
                     self.rows.remeasure_items(row..row + 1);
@@ -287,7 +291,7 @@ impl Workspace {
 
     fn request_translations(&self, requests: impl IntoIterator<Item = Request>) {
         for request in requests {
-            if self.requests.try_send(request).is_err() {
+            if self.requests.send(request).is_err() {
                 warn!("the translation thread is no longer running");
                 return;
             }
@@ -667,7 +671,7 @@ impl Workspace {
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_entries = !self.transcript.entries().is_empty();
-        let is_busy = !self.models_ready && self.problem.is_none();
+        let is_busy = self.loading().is_some();
         let speakers = self.transcript.speaker_count();
         h_flex()
             .justify_between()
@@ -725,13 +729,25 @@ impl Workspace {
             )
     }
 
+    /// What is still being loaded, unless that failed.
+    fn loading(&self) -> Option<&'static str> {
+        match (self.speech_ready, self.translation_ready) {
+            _ if self.problem.is_some() => None,
+            (false, _) => Some("Loading speech recognition"),
+            (true, false) => Some("Loading translation"),
+            (true, true) => None,
+        }
+    }
+
     fn status(&self) -> String {
         let source = self
             .source
             .as_ref()
             .map_or("the source", |source| source.name.as_str());
+        if let Some(loading) = self.loading() {
+            return loading.into();
+        }
         match self.listening {
-            _ if !self.models_ready && self.problem.is_none() => "Loading models".into(),
             Listening::Stopped => "Not listening".into(),
             Listening::Connecting => format!("Connecting to {source}"),
             Listening::Active => format!("Listening to {source}"),
@@ -839,7 +855,7 @@ mod tests {
     fn sentences_are_shown_and_translated(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (sessions, _session_queue) = async_channel::unbounded();
-        let (requests, request_queue) = async_channel::unbounded();
+        let (requests, request_queue) = mpsc::channel();
         let window = cx
             .add_window(|window, cx| Workspace::build(sessions, requests, settings(), window, cx));
 
@@ -864,7 +880,7 @@ mod tests {
         assert_eq!(request_queue.try_recv().unwrap().subject, Subject::Draft(0));
         let request = request_queue.try_recv().unwrap();
         assert_eq!(request.subject, Subject::Sentence(0));
-        assert!(request_queue.is_empty());
+        assert!(request_queue.try_recv().is_err());
 
         window
             .update(cx, |this, window, cx| {
@@ -898,7 +914,7 @@ mod tests {
             cx.update(gpui_kit::init);
             cx.update(|cx| Theme::change(mode, None, cx));
             let (sessions, _session_queue) = async_channel::unbounded();
-            let (requests, _request_queue) = async_channel::unbounded();
+            let (requests, _request_queue) = mpsc::channel();
             let opening = cx.update(|cx| {
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -927,8 +943,6 @@ mod tests {
             capture(&mut cx, "empty");
             update(&mut cx, window, converse);
             capture(&mut cx, "conversation");
-            update(&mut cx, window, select_source);
-            capture(&mut cx, "source");
             cx.update_window(window, |_, window, cx| {
                 let position = point(px(200.), px(85.));
                 let button = MouseButton::Left;
@@ -1001,78 +1015,100 @@ mod tests {
         .unwrap();
     }
 
-    fn select_source(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    fn converse(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         let source = |id, kind, name: &str, detail: Option<&str>| AudioSource {
             id: SourceId::new(id),
             kind,
             name: name.into(),
             detail: detail.map(str::to_owned),
         };
-        let long_title = "An interview about the history of computing, part one of three - Videos";
         let sources = vec![
-            source(1, SourceKind::Application, "Firefox", Some(long_title)),
+            source(1, SourceKind::Application, "Firefox", Some("Team meeting")),
             source(2, SourceKind::Application, "Discord", None),
             source(3, SourceKind::Microphone, "Desk microphone", None),
             source(4, SourceKind::Output, "Headphones", None),
         ];
+        this.source = sources.first().cloned();
         this.on_audio_event(AudioEvent::SourcesChanged(sources), window, cx);
-        this.source = this.sources.first().cloned();
-        this.update_sources(this.sources.clone(), window, cx);
-        this.source_select
-            .update(cx, |select, cx| select.focus(window, cx));
-    }
-
-    fn converse(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-        this.models_ready = true;
+        this.speech_ready = true;
+        this.translation_ready = true;
         this.listening = Listening::Active;
-        this.started = Instant::now().checked_sub(Duration::from_secs(83));
-        for (event, translation) in [
+
+        for (seconds, speaker, code, text, translation) in [
             (
-                sentence(
-                    "Könnten Sie mir sagen, wann der nächste Zug nach München fährt?",
-                    "de",
-                    0,
-                ),
-                "Could you tell me when the next train leaves for Munich?",
+                64,
+                0,
+                "ja",
+                "新人の佐藤くん、どう?",
+                "What do you think of the new guy, Sato-kun?",
             ),
             (
-                sentence("Ich muss um acht Uhr dort sein.", "de", 0),
-                "I have to be there at eight.",
+                67,
+                1,
+                "ja",
+                "真面目だけど、ちょっと抜けてる。",
+                "He's serious, but a bit scatterbrained.",
             ),
             (
-                sentence("There is one in ten minutes, on platform four.", "en", 1),
-                "",
+                71,
+                0,
+                "ja",
+                "昨日も遅刻したらしいね。",
+                "Looks like he was late again yesterday.",
             ),
             (
-                sentence("すみません、明日の会議は何時から始まりますか？", "ja", 2),
-                "Excuse me, what time does the meeting start tomorrow?",
+                74,
+                0,
+                "ja",
+                "辞めないといいけど。",
+                "I hope he doesn't quit.",
+            ),
+            (79, 2, "en", "Give him some time.", ""),
+            (
+                85,
+                3,
+                "de",
+                "Alles hat ein Ende, nur die Wurst hat zwei.",
+                "Everything has an end, except the sausage, which has two.",
             ),
         ] {
+            this.started = Instant::now().checked_sub(Duration::from_secs(seconds));
             let position = this.transcript.entries().len();
-            this.on_speech_event(event, window, cx);
+            this.on_speech_event(sentence(text, code, speaker), window, cx);
             if !translation.is_empty() {
-                let request = Request {
-                    subject: Subject::Sentence(position),
-                    text: String::new(),
-                    from: language("de"),
-                    to: language("en"),
-                    generation: 0,
-                };
-                let text = translation.into();
-                this.on_translation_event(
-                    TranslationEvent::Translated { request, text },
-                    window,
-                    cx,
-                );
+                translate(this, Subject::Sentence(position), translation, window, cx);
             }
         }
-        this.on_speech_event(
-            SpeechEvent::Draft {
-                text: "No te preocupes, ya lo tengo".into(),
-                language: Some(language("es")),
-            },
+        let draft = SpeechEvent::Draft {
+            text: "No te preocupes, ya lo tengo".into(),
+            language: Some(language("es")),
+        };
+        this.on_speech_event(draft, window, cx);
+        let position = this.transcript.entries().len();
+        translate(
+            this,
+            Subject::Draft(position),
+            "Don't worry, I've got it",
             window,
             cx,
         );
+    }
+
+    fn translate(
+        this: &mut Workspace,
+        subject: Subject,
+        translation: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let request = Request {
+            subject,
+            text: String::new(),
+            context: Vec::new(),
+            to: language("en"),
+            generation: 0,
+        };
+        let text = translation.into();
+        this.on_translation_event(TranslationEvent::Translated { request, text }, window, cx);
     }
 }

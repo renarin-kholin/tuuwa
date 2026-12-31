@@ -1,0 +1,141 @@
+//! Running the translation model with llama.cpp.
+//!
+//! llama.cpp runs in a process of its own, because it cannot be linked together
+//! with whisper.cpp: both contain a different version of the same library.
+
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+use ureq::Agent;
+
+/// Loading takes a few seconds from a fast disk, but possibly much longer.
+const START_TIMEOUT: Duration = Duration::from_secs(180);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tokens for the conversation, the sentence and its translation together.
+const CONTEXT_TOKENS: &str = "4096";
+/// Longest translation. Only reached if the model starts to repeat itself.
+const MAX_ANSWER_TOKENS: u32 = 300;
+
+/// A llama.cpp server that only this process can use. Dropping it ends it.
+pub struct Server {
+    process: Child,
+    agent: Agent,
+    address: String,
+    key: String,
+}
+
+impl Server {
+    /// Starts `program` with `model` and waits until it is loaded.
+    pub fn start(program: &Path, model: &Path) -> Result<Self> {
+        let port = free_port().context("could not find a free port")?;
+        let key = random_key().context("could not generate a key")?;
+        let process = spawn(program, model, port, &key)
+            .with_context(|| format!("could not start {}", program.display()))?;
+        let agent = Agent::config_builder()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .proxy(None)
+            .build()
+            .into();
+        let mut server = Self {
+            process,
+            agent,
+            address: format!("http://{}:{port}", Ipv4Addr::LOCALHOST),
+            key,
+        };
+        server.wait_until_ready()?;
+        Ok(server)
+    }
+
+    /// Answers `prompt` with the most likely text.
+    pub fn complete(&self, prompt: &str) -> Result<String> {
+        let mut response = self
+            .agent
+            .post(format!("{}/v1/chat/completions", self.address))
+            .header("Authorization", format!("Bearer {}", self.key))
+            .send_json(json!({
+                "messages": [{ "role": "user", "content": prompt }],
+                "temperature": 0,
+                "max_tokens": MAX_ANSWER_TOKENS,
+                // Reuse the work done for the part shared with the last prompt.
+                "cache_prompt": true,
+            }))
+            .context("the translation model did not answer")?;
+        let answer: Value = response.body_mut().read_json()?;
+        answer["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::to_owned)
+            .context("the translation model gave an unexpected answer")
+    }
+
+    fn wait_until_ready(&mut self) -> Result<()> {
+        let started = Instant::now();
+        while started.elapsed() < START_TIMEOUT {
+            if let Some(status) = self.process.try_wait()? {
+                bail!("the translation model could not be loaded ({status})");
+            }
+            let health = self.agent.get(format!("{}/health", self.address)).call();
+            if health.is_ok() {
+                debug!("translation model loaded in {:?}", started.elapsed());
+                return Ok(());
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        bail!("the translation model took too long to load")
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let result = self.process.kill().and_then(|()| self.process.wait());
+        if let Err(error) = result {
+            warn!("could not stop the translation model: {error}");
+        }
+    }
+}
+
+fn spawn(program: &Path, model: &Path, port: u16, key: &str) -> io::Result<Child> {
+    let start = |mut command: Command| {
+        command
+            .arg("--model")
+            .arg(model)
+            .args(["--host", &Ipv4Addr::LOCALHOST.to_string()])
+            .args(["--port", &port.to_string()])
+            .args(["--ctx-size", CONTEXT_TOKENS])
+            .args(["--parallel", "1"])
+            .args(["--log-verbosity", "1"])
+            .args(["--offline", "--no-ui", "--no-slots"])
+            // Unlike arguments, the environment is hidden from other users.
+            .env("LLAMA_API_KEY", key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+    };
+    // Has the kernel end the server even if this process crashes. Otherwise it
+    // would keep occupying the GPU.
+    let mut supervised = Command::new("setpriv");
+    supervised.args(["--pdeathsig", "KILL"]).arg(program);
+    match start(supervised) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => start(Command::new(program)),
+        result => result,
+    }
+}
+
+fn free_port() -> io::Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn random_key() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}

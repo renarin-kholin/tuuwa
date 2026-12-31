@@ -6,7 +6,12 @@ use std::time::Duration;
 
 use crate::language::Language;
 use crate::speech::SpeakerId;
-use crate::translation::{Request, Subject};
+use crate::translation::{Line, Request, Subject};
+
+/// Fewest and most sentences a translation takes into account. The window moves in
+/// steps, as the translator reuses its work while the beginning stays the same.
+const MIN_CONTEXT: usize = 8;
+const CONTEXT_STEP: usize = 8;
 
 /// Whether and how a piece of text can be read in the target language.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,20 +224,35 @@ impl Transcript {
     fn initial_translation(&self, language: Option<Language>) -> Translation {
         match language {
             Some(language) if language == self.target => Translation::NotNeeded,
-            Some(_) => Translation::Pending,
-            None => Translation::Unavailable,
+            Some(language) if language.translation_name().is_some() => Translation::Pending,
+            _ => Translation::Unavailable,
         }
     }
 
     fn request(&self, subject: Subject, text: &str, from: Option<Language>) -> Option<Request> {
-        let from = from.filter(|language| *language != self.target)?;
+        if self.initial_translation(from) != Translation::Pending {
+            return None;
+        }
+        let (Subject::Draft(position) | Subject::Sentence(position)) = subject;
         Some(Request {
             subject,
             text: text.to_owned(),
-            from,
+            context: self.context(position),
             to: self.target,
             generation: self.generation,
         })
+    }
+
+    /// What was said right before the sentence at `position`.
+    fn context(&self, position: usize) -> Vec<Line> {
+        let start = position.saturating_sub(MIN_CONTEXT) / CONTEXT_STEP * CONTEXT_STEP;
+        self.entries[start..position]
+            .iter()
+            .map(|entry| Line {
+                speaker: self.speaker_name(entry.speaker),
+                text: entry.text.clone(),
+            })
+            .collect()
     }
 }
 
@@ -276,6 +296,21 @@ mod tests {
             transcript.entries()[1].translation,
             Translation::Done("Hello".into())
         );
+    }
+
+    #[test]
+    fn translations_know_what_was_said_before() {
+        let mut transcript = Transcript::new(language("en"));
+        assert!(say(&mut transcript, "0", "ja").unwrap().context.is_empty());
+        for index in 1..30 {
+            let context = say(&mut transcript, &index.to_string(), "ja")
+                .unwrap()
+                .context;
+            assert!(context.len() >= index.min(MIN_CONTEXT));
+            assert!(context.len() < MIN_CONTEXT + CONTEXT_STEP);
+            assert_eq!(context.last().unwrap().text, (index - 1).to_string());
+            assert_eq!(context[0].speaker, "Speaker 1");
+        }
     }
 
     #[test]

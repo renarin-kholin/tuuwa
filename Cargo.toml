@@ -8,8 +8,8 @@ description = "Live, local speech transcription, speaker identification and tran
 [dependencies]
 anyhow = "1"
 async-channel = "2"
-ct2rs = { version = "0.12", default-features = false, features = ["dnnl", "tokenizers"] }
 dirs = "6"
+flate2 = "1"
 gpui-kit = "1.2"
 pipewire = { version = "0.10", features = ["v0_3_44"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,9 +17,10 @@ serde_json = "1"
 sha2 = "0.10"
 # Shared, because linking it statically clashes with the C++ in whisper.cpp.
 sherpa-onnx = { version = "2", default-features = false, features = ["shared"] }
+tar = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ureq = "3"
+ureq = { version = "3", features = ["json"] }
 whisper-rs = { version = "0.16", features = ["tracing_backend", "vulkan"] }
 
 [dev-dependencies]
