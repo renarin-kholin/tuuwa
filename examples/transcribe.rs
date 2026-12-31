@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use sherpa_onnx::Wave;
 use tracing_subscriber::EnvFilter;
-use tuuwa::audio::SAMPLE_RATE;
+use tuuwa::audio::{Chunk, SAMPLE_RATE, Track};
 use tuuwa::language::Language;
 use tuuwa::models::ModelStore;
 use tuuwa::speech::{Pipeline, Session, SpeechEvent};
@@ -62,8 +62,12 @@ fn main() -> Result<()> {
             match event {
                 TranslationEvent::Translated { request, text } => match request.subject {
                     Subject::Sentence(index) => println!("{elapsed:6.2}  #{index:<3} = {text}"),
-                    Subject::Draft(index) => println!("{elapsed:6.2}  draft #{index} = {text}"),
+                    Subject::Draft(..) => println!("{elapsed:6.2}  draft = {text}"),
                 },
+                TranslationEvent::Ambiguous {
+                    request,
+                    alternative,
+                } => println!("{elapsed:6.2}  {:?} or: {alternative}", request.subject),
                 other => println!("{elapsed:6.2}  {other:?}"),
             }
         }
@@ -74,7 +78,11 @@ fn main() -> Result<()> {
         for (index, chunk) in samples.chunks(CHUNK).enumerate() {
             let due = Duration::from_secs_f64(((index + 1) * CHUNK) as f64 / SAMPLE_RATE as f64);
             thread::sleep(due.saturating_sub(start.elapsed()));
-            if sender.send_blocking(chunk.to_vec()).is_err() {
+            let chunk = Chunk {
+                track: Track::Conversation,
+                samples: chunk.to_vec(),
+            };
+            if sender.send_blocking(chunk).is_err() {
                 return;
             }
         }
@@ -90,13 +98,19 @@ fn main() -> Result<()> {
         let elapsed = start.elapsed();
         let seconds = elapsed.as_secs_f32();
         let request = match event {
-            SpeechEvent::Draft { text, language } => {
+            SpeechEvent::Draft {
+                track,
+                text,
+                language,
+            } => {
                 if !text.is_empty() {
                     println!("{seconds:6.2}  draft {text}");
                 }
-                transcript.set_draft(text, language)
+                transcript.set_draft(track, text, language)
             }
             SpeechEvent::Sentence {
+                id,
+                track,
                 text,
                 language,
                 speaker,
@@ -105,7 +119,13 @@ fn main() -> Result<()> {
                 let name = transcript.speaker_name(speaker);
                 let code = language.map_or("??", Language::code);
                 println!("{seconds:6.2}  #{index:<3} {name} [{code}] {text}");
-                transcript.push(text, language, speaker, elapsed)
+                transcript.push(id, track, text, language, speaker, elapsed)
+            }
+            SpeechEvent::SpeakerChanged { id, speaker } => {
+                transcript.set_speaker(id, speaker);
+                let name = transcript.speaker_name(speaker);
+                println!("{seconds:6.2}  #{} was said by {name}", id.0);
+                None
             }
             SpeechEvent::Ready | SpeechEvent::Failed(_) => None,
         };

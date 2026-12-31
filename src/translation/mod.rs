@@ -4,6 +4,7 @@
 //! rarely says who did something. A sentence can therefore only be translated well
 //! together with what was said before it.
 
+mod doubt;
 mod server;
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -15,6 +16,7 @@ use async_channel::Sender;
 use tracing::{error, warn};
 
 use self::server::Server;
+use crate::audio::Track;
 use crate::language::Language;
 use crate::models::ModelStore;
 
@@ -26,9 +28,8 @@ const MAX_LIVE_SENTENCES: usize = 3;
 /// What a translation belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Subject {
-    /// The sentence being spoken, which will take this position in the transcript.
-    /// Only the latest request matters.
-    Draft(usize),
+    /// The sentence being spoken on a track. Only the latest request matters.
+    Draft(Track, u64),
     /// A finished sentence, by its position in the transcript.
     Sentence(usize),
 }
@@ -42,6 +43,7 @@ pub struct Line {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
+    pub track: Track,
     pub subject: Subject,
     pub text: String,
     /// What was said before, oldest first.
@@ -64,6 +66,12 @@ pub enum TranslationEvent {
     Translated {
         request: Request,
         text: String,
+    },
+    /// A translated sentence means something else if the context is ignored, so the
+    /// translation relies on the context having been understood.
+    Ambiguous {
+        request: Request,
+        alternative: String,
     },
     Failed(String),
 }
@@ -125,12 +133,26 @@ fn run(
             Some((draft, text)) if draft.asks_the_same_as(&request) => text.clone(),
             _ => translator.translate(&request)?,
         };
-        if matches!(request.subject, Subject::Draft(_)) {
+        if matches!(request.subject, Subject::Draft(..)) {
             next_draft = Instant::now() + DRAFT_INTERVAL;
             last_draft = Some((request.clone(), text.clone()));
         }
-        let event = TranslationEvent::Translated { request, text };
+        let event = TranslationEvent::Translated {
+            request: request.clone(),
+            text: text.clone(),
+        };
         if events.send_blocking(event).is_err() {
+            return Ok(());
+        }
+        // The user has the translation already, so this delays nothing but the next.
+        if let Some(alternative) = translator.alternative(&request, &text)?
+            && events
+                .send_blocking(TranslationEvent::Ambiguous {
+                    request,
+                    alternative,
+                })
+                .is_err()
+        {
             return Ok(());
         }
     }
@@ -139,7 +161,8 @@ fn run(
 /// Orders requests by how much the user is waiting for them.
 #[derive(Default)]
 struct Queue {
-    draft: Option<Request>,
+    /// At most one for each track.
+    drafts: Vec<Request>,
     /// Ordered by position in the transcript.
     sentences: Vec<Request>,
 }
@@ -150,10 +173,13 @@ impl Queue {
         self.sentences
             .retain(|queued| queued.to == request.to && queued.generation == request.generation);
         match request.subject {
-            Subject::Draft(_) => self.draft = Some(request),
+            Subject::Draft(track, _) => {
+                self.forget_draft(track);
+                self.drafts.push(request);
+            }
             Subject::Sentence(position) => {
                 // A finished sentence replaces the draft it grew out of.
-                self.draft = None;
+                self.forget_draft(request.track);
                 let index = self.sentences.partition_point(
                     |queued| matches!(queued.subject, Subject::Sentence(other) if other < position),
                 );
@@ -162,8 +188,12 @@ impl Queue {
         }
     }
 
+    fn forget_draft(&mut self, track: Track) {
+        self.drafts.retain(|draft| draft.track != track);
+    }
+
     fn is_empty(&self) -> bool {
-        self.draft.is_none() && self.sentences.is_empty()
+        self.drafts.is_empty() && self.sentences.is_empty()
     }
 
     /// Takes what was just said first, then the draft if it is due, then older
@@ -173,9 +203,10 @@ impl Queue {
         if is_live {
             return Some(self.sentences.remove(0));
         }
-        self.draft
-            .take_if(|_| is_draft_due)
-            .or_else(|| self.sentences.pop())
+        if is_draft_due && !self.drafts.is_empty() {
+            return Some(self.drafts.remove(0));
+        }
+        self.sentences.pop()
     }
 }
 
@@ -194,7 +225,25 @@ impl Translator {
     }
 
     pub fn translate(&mut self, request: &Request) -> Result<String> {
-        let prompt = prompt(request).context("this language cannot be translated to")?;
+        self.ask(prompt(request))
+    }
+
+    /// Finds a different way to understand a finished sentence, if there is one.
+    fn alternative(&mut self, request: &Request, text: &str) -> Result<Option<String>> {
+        let is_finished = matches!(request.subject, Subject::Sentence(_));
+        if !is_finished || request.context.is_empty() || !doubt::is_terse(&request.text) {
+            return Ok(None);
+        }
+        let without_context = Request {
+            context: Vec::new(),
+            ..request.clone()
+        };
+        let alternative = self.translate(&without_context)?;
+        Ok(doubt::differs(text, &alternative).then_some(alternative))
+    }
+
+    fn ask(&mut self, prompt: Option<String>) -> Result<String> {
+        let prompt = prompt.context("this language cannot be translated to")?;
         let answer = self.server.complete(&prompt).or_else(|error| {
             warn!("restarting the translation model: {error:#}");
             self.server = Server::start(&self.models.llama_server(), &self.models.translation())?;
@@ -233,6 +282,7 @@ mod tests {
 
     fn request(subject: Subject, to: &str) -> Request {
         Request {
+            track: Track::Conversation,
             subject,
             text: "Hello".into(),
             context: Vec::new(),
@@ -262,7 +312,7 @@ mod tests {
     #[test]
     fn finished_sentences_replace_drafts() {
         let mut queue = Queue::default();
-        queue.push(request(Subject::Draft(0), "de"));
+        queue.push(request(Subject::Draft(Track::Conversation, 0), "de"));
         queue.push(request(Subject::Sentence(0), "de"));
         assert_eq!(next(&mut queue, true), Some(Subject::Sentence(0)));
         assert!(queue.is_empty());
@@ -273,12 +323,30 @@ mod tests {
         let mut queue = Queue::default();
         queue.push(request(Subject::Sentence(1), "de"));
         queue.push(request(Subject::Sentence(0), "de"));
-        queue.push(request(Subject::Draft(2), "de"));
+        queue.push(request(Subject::Draft(Track::Conversation, 2), "de"));
         assert_eq!(next(&mut queue, true), Some(Subject::Sentence(0)));
         assert_eq!(next(&mut queue, true), Some(Subject::Sentence(1)));
         assert_eq!(next(&mut queue, false), None);
         assert!(!queue.is_empty());
-        assert_eq!(next(&mut queue, true), Some(Subject::Draft(2)));
+        assert_eq!(
+            next(&mut queue, true),
+            Some(Subject::Draft(Track::Conversation, 2))
+        );
+    }
+
+    #[test]
+    fn tracks_do_not_disturb_each_other() {
+        let mut queue = Queue::default();
+        let own = Request {
+            track: Track::User,
+            ..request(Subject::Draft(Track::User, 0), "de")
+        };
+        queue.push(own);
+        queue.push(request(Subject::Draft(Track::Conversation, 0), "de"));
+        queue.push(request(Subject::Sentence(0), "de"));
+        assert_eq!(next(&mut queue, true), Some(Subject::Sentence(0)));
+        assert_eq!(next(&mut queue, true), Some(Subject::Draft(Track::User, 0)));
+        assert!(queue.is_empty());
     }
 
     #[test]
@@ -287,8 +355,11 @@ mod tests {
         for position in 0..20 {
             queue.push(request(Subject::Sentence(position), "de"));
         }
-        queue.push(request(Subject::Draft(20), "de"));
-        assert_eq!(next(&mut queue, true), Some(Subject::Draft(20)));
+        queue.push(request(Subject::Draft(Track::Conversation, 20), "de"));
+        assert_eq!(
+            next(&mut queue, true),
+            Some(Subject::Draft(Track::Conversation, 20))
+        );
         assert_eq!(next(&mut queue, true), Some(Subject::Sentence(19)));
     }
 

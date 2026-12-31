@@ -9,20 +9,37 @@ pub use self::source::{AudioSource, SourceId, SourceKind};
 /// Sample rate of all audio handed to the speech pipeline.
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// Which side of the conversation audio belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Track {
+    /// What the user chose to follow. Any number of people may speak.
+    Conversation,
+    /// The user's own microphone.
+    User,
+}
+
+impl Track {
+    pub const ALL: [Self; 2] = [Self::Conversation, Self::User];
+}
+
 /// A run of mono samples at [`SAMPLE_RATE`].
-pub type Samples = Vec<f32>;
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chunk {
+    pub track: Track,
+    pub samples: Vec<f32>,
+}
 
 /// Something the audio service wants the application to know.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioEvent {
     /// The set of available sources changed.
     SourcesChanged(Vec<AudioSource>),
-    /// Audio is flowing from the selected source.
-    Capturing,
-    /// The selected source went away. Capture resumes when it comes back.
-    SourceLost,
-    /// Capturing from the selected source failed.
-    CaptureFailed(String),
+    /// Audio is flowing.
+    Capturing(Track),
+    /// The source of a track went away. Capture resumes when it comes back.
+    SourceLost(Track),
+    /// The source of a track cannot be captured.
+    CaptureFailed(Track, String),
     /// The connection to the audio server is gone.
     Disconnected(String),
 }

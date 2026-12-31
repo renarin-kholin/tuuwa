@@ -12,8 +12,22 @@ pub const EMBLEM: &str = "brand/emblem.svg";
 icon_assets!(
     Icons,
     [
-        AppWindow, ArrowDown, ArrowRight, AudioLines, Copy, Download, Languages, Mic, Play, Square,
-        Trash, Volume2, X,
+        AppWindow,
+        ArrowDown,
+        ArrowRight,
+        Check,
+        CirclePlay,
+        CircleQuestionMark,
+        Copy,
+        Download,
+        Mic,
+        Phone,
+        Play,
+        Square,
+        Trash,
+        Users,
+        Volume2,
+        X,
     ]
 );
 

@@ -25,12 +25,17 @@ speakers apart, and subtitles every sentence in your language.
 - **Live:** text appears while people are still speaking, together with a translation.
 - **Any source:** follow a single app, such as a call or a browser tab, a microphone,
   or a whole output device.
-- **Speakers:** voices are told apart automatically. Click on a name to change it.
+- **Your side, too:** include your microphone to have both sides of a call in the
+  transcript.
+- **Speakers:** up to eight voices are told apart automatically. Click on a name to
+  change it. Giving two speakers the same name merges them.
 - **Multilingual:** the language is detected for every sentence, so a conversation can
   switch between languages freely.
 - **Translation with context:** sentences are translated together with what was said
   before. This matters for languages such as Japanese, which leave out whatever is
   clear from context.
+- **Honest about doubts:** short remarks that could be meant differently are marked,
+  together with the other meaning.
 - **Private:** no audio or text leaves your computer. The network is only used to
   download the models once. If the app you follow stops playing, Tuuwa waits for it
   and never switches to your microphone.
@@ -62,9 +67,17 @@ native libraries and takes a few minutes.
 
 ## Use
 
-1. On the first start, let Tuuwa download its models.
-2. Choose what to listen to. Applications are listed while they play sound.
-3. Choose the language to translate to, and press **Start**.
+1. On the first start, choose your language and what you want to follow, and let Tuuwa
+   download its models.
+2. Under **Listen to**, choose an app or device. Apps are listed while they play sound.
+3. For calls, choose your microphone under **Your voice**. Use headphones, so that it
+   does not pick up the others. Tuuwa ignores most of such an echo, but not all of it.
+4. Press **Start**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-guide.png">
+  <img src="docs/images/light-guide.png" alt="The guide for new users, with steps for calls, videos and people in the same room">
+</picture>
 
 If only one language is spoken, choosing it under **Spoken** makes recognition faster
 and more reliable.
@@ -76,7 +89,11 @@ them elsewhere.
 
 - Translations can be wrong, in particular about who is meant when a sentence does not
   say. Do not rely on them where mistakes have consequences.
-- Very short remarks may be attributed to nobody or to the wrong speaker.
+- The marks for doubtful translations only cover short remarks. A translation without
+  one can still be wrong.
+- Someone new is "Unknown" until they have spoken for about two seconds in total.
+- Switching languages between sentences works, but if it happens without any pause, one
+  of the sentences may be missing. Languages mixed within a sentence are often misheard.
 - Bosnian, Faroese, Hausa, Lingala, Maori, Occitan, Shona and Yoruba are transcribed
   but not translated.
 
@@ -85,18 +102,25 @@ them elsewhere.
 ```mermaid
 flowchart LR
     source([App, microphone<br>or output]) --> audio
-    audio[audio<br>PipeWire] --> speech[speech<br>Silero, Whisper, CAM++]
+    audio[audio<br>PipeWire] --> speech[speech<br>Silero, Whisper]
+    speech -- audio --> speakers[speakers<br>Nemotron]
+    speakers -- who spoke when --> speech
     speech --> transcript[ui<br>transcript]
     transcript -- sentence and context --> translation[translation<br>Hy-MT3]
     translation --> transcript
 ```
 
-Each box is a thread that owns its own resources, and a module of the same name.
+Each box is a thread that owns its own resources.
 
 While someone speaks, the current sentence is transcribed again about four times a
 second as a draft. It is final once two drafts agree on it and speech has moved on, or
-when the speaker pauses. Every sentence is then compared with the voices heard so far
-and translated together with the 8 to 15 sentences before it.
+when the speaker pauses. Every sentence is then translated together with the 8 to 15
+sentences before it. A short remark is translated once more without them. If the result
+is entirely different, the remark is marked as doubtful.
+
+Who is speaking is determined from the continuous audio, not from single sentences. That
+takes about a second longer, so the speaker of a sentence may be corrected shortly after
+it appears.
 
 The translation model runs in a separate `llama-server` process that only Tuuwa can
 access and that ends with it. It is downloaded from the
@@ -109,7 +133,7 @@ models. Linking llama.cpp is not possible, as it clashes with whisper.cpp.
 | ------------------- | ------------------------------------------------------------------------------------------------- | ---------- |
 | Speech recognition  | [Whisper large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp), 5-bit                      | MIT        |
 | Translation         | [Hy-MT3 7B](https://huggingface.co/tencent/Hy-MT3-7B-GGUF), 4-bit                                  | Apache 2.0 |
-| Speaker recognition | [3D-Speaker CAM++](https://github.com/modelscope/3D-Speaker)                                       | Apache 2.0 |
+| Speaker recognition | [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization), 8-bit              | OpenMDW 1.1 |
 | Voice activity      | [Silero VAD](https://github.com/snakers4/silero-vad)                                               | MIT        |
 
 ## Development

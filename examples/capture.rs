@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use tuuwa::audio::{AudioEvent, AudioService, SAMPLE_RATE};
+use tuuwa::audio::{AudioEvent, AudioService, SAMPLE_RATE, Track};
 
 const DISCOVERY: Duration = Duration::from_millis(500);
 const MEASUREMENT: Duration = Duration::from_secs(4);
@@ -38,13 +38,14 @@ fn main() -> Result<()> {
         .find(|source| source.name == name)
         .with_context(|| format!("there is no source called {name}"))?;
     let (sink, samples) = async_channel::unbounded();
-    audio.start(source.id, sink);
+    audio.start(vec![(Track::Conversation, source.id)], sink);
     let start = Instant::now();
     let (mut count, mut peak) = (0, 0_f32);
     while start.elapsed() < MEASUREMENT {
         while let Ok(chunk) = samples.try_recv() {
-            count += chunk.len();
+            count += chunk.samples.len();
             peak = chunk
+                .samples
                 .iter()
                 .fold(peak, |peak, sample| peak.max(sample.abs()));
         }

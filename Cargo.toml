@@ -10,9 +10,12 @@ repository = "https://github.com/renarin-kholin/tuuwa"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+bzip2 = "0.6"
 dirs = "6"
 flate2 = "1"
 gpui-kit = "1.2"
+# Uses the ONNX runtime that sherpa-onnx brings along.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-28", "load-dynamic", "std"] }
 pipewire = { version = "0.10", features = ["v0_3_44"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

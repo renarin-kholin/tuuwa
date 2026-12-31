@@ -1,5 +1,7 @@
 //! Finding where sentences end in recognized text.
 
+use crate::language::is_unspaced;
+
 /// Words whose trailing period does not end a sentence.
 const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "st", "vs", "jr", "sr", "no", "e.g", "i.e", "z.b", "sra",
@@ -57,18 +59,6 @@ fn is_terminator(char: char) -> bool {
             | '။'
             | '។'
     )
-}
-
-/// Whether a character belongs to a script that does not put spaces between
-/// sentences: Chinese, Japanese, Thai, Lao, Burmese or Khmer.
-fn is_unspaced(char: char) -> bool {
-    matches!(char,
-        '\u{3000}'..='\u{30FF}'
-        | '\u{3400}'..='\u{9FFF}'
-        | '\u{FF00}'..='\u{FFEF}'
-        | '\u{0E00}'..='\u{0EFF}'
-        | '\u{1000}'..='\u{109F}'
-        | '\u{1780}'..='\u{17FF}')
 }
 
 fn is_closing(char: char) -> bool {
