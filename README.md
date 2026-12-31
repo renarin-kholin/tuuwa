@@ -131,3 +131,8 @@ TUUWA_SCREENSHOTS=/some/directory cargo test --release screenshots -- --ignored
 The interface is built with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit), with icons from
 [Lucide](https://lucide.dev).
+
+## License
+
+Tuuwa is available under the [MIT License](LICENSE). The models it downloads have their
+own licenses, listed [above](#models).
