@@ -37,7 +37,7 @@ speakers apart, and subtitles every sentence in your language.
 - **Honest about doubts:** short remarks that could be meant differently are marked,
   together with the other meaning.
 - **Floating captions:** the latest sentences stay above all other windows, even in
-  fullscreen. Clicks go through to whatever is below.
+  fullscreen. On Linux, clicks go through to whatever is below.
 - **History:** conversations are saved as they happen. Search, reopen, export or delete
   them at any time.
 - **Private:** no audio or text leaves your computer. The network is only used to
@@ -58,9 +58,12 @@ You need:
   - Linux on x86-64 with PipeWire, as recent as Ubuntu 24.04, Fedora 40 or Debian 13
   - Windows 11, or Windows 10 version 2004 and later, on x86-64
   - macOS 14.4 or later on a Mac with an Apple chip
-- On Linux and Windows, a GPU with Vulkan support. The best models need about 7 GB of its memory, the light
-  ones about 3 GB. With less, parts of them run on the CPU, which may not keep up with
-  live speech.
+- On Linux and Windows, a GPU with Vulkan support. The best models need about 7 GB of its
+  memory, the light ones about 3 GB. With less, parts of them run on the CPU, which may
+  not keep up with live speech. Without such a GPU, text appears many seconds late.
+- On Macs, the light models are recommended unless you have a Pro, Max or Ultra chip and
+  24 GB of memory
+- On Linux and Windows, a processor with AVX2, which most have since about 2015
 - 3 to 6 GB of disk space for the models
 
 When there is a new version, Tuuwa offers to update itself. On macOS, it only tells you
@@ -149,8 +152,7 @@ The button at the top left lists earlier conversations. Drag its edge to change 
 width. Conversations are stored in
 `~/.local/share/tuuwa/conversations`, or `%APPDATA%\tuuwa\conversations` on Windows and
 `~/Library/Application Support/tuuwa/conversations` on macOS, in files that only you can
-read. **New** starts a
-new conversation and keeps the last one.
+read. **New** starts a new conversation and keeps the last one.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-history.png">
@@ -175,9 +177,9 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
   <img src="docs/images/light-settings.png" alt="The settings, with a list of models to choose from">
 </picture>
 
-Models are stored in `~/.local/share/tuuwa/models`, `%LOCALAPPDATA%\tuuwa\models`
-on Windows and `~/Library/Application Support/tuuwa/models` on macOS. Set `TUUWA_MODELS_DIR` to keep
-them elsewhere.
+Models are stored in `~/.local/share/tuuwa/models`, or `%LOCALAPPDATA%\tuuwa\models` on
+Windows and `~/Library/Application Support/tuuwa/models` on macOS. Set `TUUWA_MODELS_DIR`
+to keep them elsewhere.
 
 ### Limitations
 
@@ -188,10 +190,10 @@ them elsewhere.
 - Someone new is "Unknown" until they have spoken for about two seconds in total.
 - Switching languages between sentences works, but if it happens without any pause, one
   of the sentences may be missing. Languages mixed within a sentence are often misheard.
-- On Linux, captions need a desktop with the `wlr-layer-shell` protocol, such as KDE Plasma, Sway
-  or Hyprland, to stay above fullscreen windows. Elsewhere, for example on GNOME, they
-  are an ordinary popup window. On Windows and macOS,
-  clicks do not go through them.
+- On Linux, captions need a desktop with the `wlr-layer-shell` protocol, such as KDE
+  Plasma, Sway or Hyprland, to stay above fullscreen windows. Elsewhere, for example on
+  GNOME, they are an ordinary popup window.
+- On Windows and macOS, clicks do not go through the captions to what is below.
 - Bosnian, Faroese, Hausa, Lingala, Maori, Occitan, Shona and Yoruba are transcribed
   but not translated.
 
