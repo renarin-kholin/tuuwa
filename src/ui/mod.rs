@@ -283,6 +283,8 @@ impl Tuuwa {
         };
         let (shows_history, shows_captions, shows_settings) = workspace.read(cx).open_parts();
         let button = |id: &'static str, icon| Button::new(id).ghost().small().icon(icon);
+        // On Windows, clicks move the window wherever the title bar is not covered.
+        let covered = || h_flex().occlude();
         TitleBar::new().child(
             h_flex()
                 .w_full()
@@ -293,18 +295,20 @@ impl Tuuwa {
                         .gap_3()
                         .when(!shows_settings, |this| {
                             this.child(
-                                button("history", IconName::PanelLeft)
-                                    .tooltip_with_action("Conversations", &ToggleHistory, None)
-                                    .toggled(shows_history)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(ToggleHistory), cx);
-                                    }),
+                                covered().child(
+                                    button("history", IconName::PanelLeft)
+                                        .tooltip_with_action("Conversations", &ToggleHistory, None)
+                                        .toggled(shows_history)
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(ToggleHistory), cx);
+                                        }),
+                                ),
                             )
                         })
                         .child(brand(cx)),
                 )
                 .child(
-                    h_flex()
+                    covered()
                         .gap_1()
                         .child(
                             button("captions", IconName::Captions)
