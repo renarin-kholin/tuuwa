@@ -37,9 +37,12 @@ jobs:
       - run: packaging/windows.ps1 dist
         shell: pwsh
       - name: Check that it installs and starts
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          $setup = Start-Process dist/Tuuwa-x86_64-setup.exe "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          $setup = Start-Process dist/Tuuwa-x86_64-setup.exe "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
+          # Unlike -Wait, this does not wait for Tuuwa, which the installer starts.
+          $setup.WaitForExit()
           if ($setup.ExitCode) { throw "The installer failed" }
           # The installer starts it, so this fails if the app has crashed in the meantime.
           Start-Sleep 10
@@ -63,6 +66,7 @@ jobs:
       - uses: ./.github/actions/setup
       - run: packaging/macos.sh dist
       - name: Check that it starts
+        timeout-minutes: 5
         run: |
           hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/tuuwa" dist/Tuuwa-arm64.dmg
           "$RUNNER_TEMP/tuuwa/Tuuwa.app/Contents/MacOS/tuuwa" --version
