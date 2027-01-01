@@ -1,21 +1,28 @@
 //! Finding and installing new versions.
 //!
-//! Releases are published on GitHub. An AppImage can replace itself. Other
-//! installations are updated the way they were installed.
+//! Releases are published on GitHub. An AppImage replaces itself, and on Windows the
+//! installer of the new version does. Other installations are updated the way they
+//! were installed.
 
-use std::fs::{self, File, Permissions};
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context as _, Result};
+use gpui_kit::App;
 use semver::Version;
 use serde::Deserialize;
 
 use crate::fetch::{RemoteFile, fetch};
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/renarin-kholin/tuuwa/releases/latest";
-const APP_IMAGE: &str = "Tuuwa-x86_64.AppImage";
+/// The file of a release that is for this system.
+const PACKAGE: &str = if cfg!(target_os = "windows") {
+    "Tuuwa-x86_64-setup.exe"
+} else if cfg!(target_os = "macos") {
+    "Tuuwa-arm64.dmg"
+} else {
+    "Tuuwa-x86_64.AppImage"
+};
 
 /// The version that is running.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -26,11 +33,11 @@ pub struct Update {
     pub version: Version,
     /// The page that describes the release.
     pub page: String,
-    app_image: Option<AppImage>,
+    package: Option<Package>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AppImage {
+struct Package {
     url: String,
     size: u64,
     sha256: String,
@@ -73,9 +80,9 @@ fn newer(release: Release, current: &Version) -> Result<Option<Update>> {
     if version <= *current {
         return Ok(None);
     }
-    let app_image = release.assets.into_iter().find_map(|asset| {
+    let package = release.assets.into_iter().find_map(|asset| {
         let sha256 = asset.digest?.strip_prefix("sha256:")?.to_owned();
-        (asset.name == APP_IMAGE).then_some(AppImage {
+        (asset.name == PACKAGE).then_some(Package {
             url: asset.browser_download_url,
             size: asset.size,
             sha256,
@@ -84,48 +91,136 @@ fn newer(release: Release, current: &Version) -> Result<Option<Update>> {
     Ok(Some(Update {
         version,
         page: release.html_url,
-        app_image,
+        package,
     }))
 }
 
 impl Update {
     /// Whether [`Self::install`] can replace the running program.
     pub fn is_installable(&self) -> bool {
-        self.app_image.is_some() && running_app_image().is_some()
+        self.package.is_some() && platform::installation().is_some()
     }
 
-    /// Replaces the running AppImage, and returns its path. The new version is used
-    /// from the next start on.
+    /// Downloads and prepares the new version, which [`restart`] then switches to.
     ///
     /// `progress` receives the share of the download that is complete.
     pub fn install(&self, mut progress: impl FnMut(f32)) -> Result<PathBuf> {
-        let path = running_app_image().context("Tuuwa does not run as an AppImage")?;
-        let app_image = self
-            .app_image
+        let installation =
+            platform::installation().context("Tuuwa cannot update this installation")?;
+        let package = self
+            .package
             .as_ref()
-            .context("the release has no AppImage")?;
-        // In the same directory, as files can only be replaced within a file system.
-        let download = path.with_added_extension("new");
+            .context("the release has nothing for this system")?;
+        let download = platform::download_path(&installation);
         let remote = RemoteFile {
-            url: &app_image.url,
-            size: app_image.size,
-            sha256: &app_image.sha256,
+            url: &package.url,
+            size: package.size,
+            sha256: &package.sha256,
         };
         fetch(&download, remote, &AtomicBool::new(false), |bytes| {
-            progress(bytes as f32 / app_image.size as f32);
+            progress(bytes as f32 / package.size as f32);
         })?;
-        fs::set_permissions(&download, Permissions::from_mode(0o755))?;
-        File::open(&download)?.sync_all()?;
-        fs::rename(&download, &path).context("could not replace the AppImage")?;
-        Ok(path)
+        platform::prepare(&download, installation)
     }
 }
 
-/// The AppImage this program was started from, if any.
-pub fn running_app_image() -> Option<PathBuf> {
-    // Set by the AppImage runtime.
-    let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
-    path.is_file().then_some(path)
+/// Starts the new version, given what [`Update::install`] returned.
+pub fn restart(installed: &Path, cx: &mut App) -> Result<()> {
+    platform::restart(installed, cx)
+}
+
+#[cfg(target_os = "linux")]
+pub use platform::installation as running_app_image;
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// The AppImage this program was started from, if any.
+    pub fn installation() -> Option<PathBuf> {
+        // Set by the AppImage runtime.
+        let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
+        path.is_file().then_some(path)
+    }
+
+    pub fn download_path(installation: &Path) -> PathBuf {
+        // In the same directory, as files can only be replaced within a file system.
+        installation.with_added_extension("new")
+    }
+
+    pub fn prepare(download: &Path, installation: PathBuf) -> Result<PathBuf> {
+        fs::set_permissions(download, Permissions::from_mode(0o755))?;
+        File::open(download)?.sync_all()?;
+        fs::rename(download, &installation).context("could not replace the AppImage")?;
+        Ok(installation)
+    }
+
+    pub fn restart(installed: &Path, cx: &mut App) -> Result<()> {
+        cx.set_restart_path(installed.to_owned());
+        cx.restart();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::process::Command;
+
+    use super::*;
+
+    /// The directory the installer put this program in, if it did.
+    pub fn installation() -> Option<PathBuf> {
+        let directory = std::env::current_exe().ok()?.parent()?.to_owned();
+        directory
+            .join("unins000.exe")
+            .is_file()
+            .then_some(directory)
+    }
+
+    pub fn download_path(_: &Path) -> PathBuf {
+        std::env::temp_dir().join(PACKAGE)
+    }
+
+    pub fn prepare(download: &Path, _: PathBuf) -> Result<PathBuf> {
+        Ok(download.to_owned())
+    }
+
+    /// Programs cannot be replaced while they run, so the installer has to do it.
+    /// It starts Tuuwa again when it is done.
+    pub fn restart(installer: &Path, cx: &mut App) -> Result<()> {
+        Command::new(installer)
+            .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .spawn()
+            .context("could not start the installer")?;
+        cx.quit();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+
+    /// Not supported yet. New versions have to be downloaded by hand.
+    pub fn installation() -> Option<PathBuf> {
+        None
+    }
+
+    pub fn download_path(installation: &Path) -> PathBuf {
+        installation.with_added_extension("new")
+    }
+
+    pub fn prepare(_: &Path, installation: PathBuf) -> Result<PathBuf> {
+        Ok(installation)
+    }
+
+    pub fn restart(_: &Path, cx: &mut App) -> Result<()> {
+        cx.restart();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -137,7 +232,7 @@ mod tests {
             tag_name: tag.into(),
             html_url: "https://example.com".into(),
             assets: vec![Asset {
-                name: APP_IMAGE.into(),
+                name: PACKAGE.into(),
                 browser_download_url: "https://example.com/app".into(),
                 size: 1,
                 digest: digest.map(str::to_owned),
@@ -156,11 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn app_images_need_a_checksum() {
+    fn packages_need_a_checksum() {
         let current = Version::new(0, 1, 0);
         let find = |digest| {
             let update = newer(release("v1.0.0", digest), &current).unwrap();
-            update.unwrap().app_image
+            update.unwrap().package
         };
         assert_eq!(find(Some("sha256:abc")).unwrap().sha256, "abc");
         assert_eq!(find(Some("md5:abc")), None);

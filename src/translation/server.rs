@@ -3,8 +3,7 @@
 //! llama.cpp runs in a process of its own, because it cannot be linked together
 //! with whisper.cpp: both contain a different version of the same library.
 
-use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -29,7 +28,7 @@ const MAX_ANSWER_TOKENS: u32 = 300;
 
 /// A llama.cpp server that only this process can use. Dropping it ends it.
 pub struct Server {
-    process: Child,
+    process: Supervised,
     agent: Agent,
     address: String,
     key: String,
@@ -99,7 +98,7 @@ impl Server {
     fn wait_until_ready(&mut self) -> Result<()> {
         let started = Instant::now();
         while started.elapsed() < START_TIMEOUT {
-            if let Some(status) = self.process.try_wait()? {
+            if let Some(status) = self.process.child.try_wait()? {
                 bail!("the translation model could not be loaded ({status})");
             }
             let health = self.agent.get(format!("{}/health", self.address)).call();
@@ -115,14 +114,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let result = self.process.kill().and_then(|()| self.process.wait());
+        let result = self
+            .process
+            .child
+            .kill()
+            .and_then(|()| self.process.child.wait());
         if let Err(error) = result {
             warn!("could not stop the translation model: {error}");
         }
     }
 }
 
-fn spawn(program: &Path, model: &Path, port: u16, key: &str) -> io::Result<Child> {
+fn spawn(program: &Path, model: &Path, port: u16, key: &str) -> io::Result<Supervised> {
     let start = |mut command: Command| {
         command
             .arg("--model")
@@ -139,14 +142,62 @@ fn spawn(program: &Path, model: &Path, port: u16, key: &str) -> io::Result<Child
             .stdout(Stdio::null())
             .spawn()
     };
-    // Has the kernel end the server even if this process crashes. Otherwise it
-    // would keep occupying the GPU.
+    start_supervised(program, start)
+}
+
+/// A program that ends together with this process, even if this process crashes.
+/// Otherwise it would keep occupying the GPU.
+struct Supervised {
+    child: Child,
+    /// Windows ends all processes of a job once nobody holds it any more.
+    #[cfg(target_os = "windows")]
+    _job: win32job::Job,
+}
+
+#[cfg(target_os = "linux")]
+fn start_supervised(
+    program: &Path,
+    start: impl Fn(Command) -> io::Result<Child>,
+) -> io::Result<Supervised> {
     let mut supervised = Command::new("setpriv");
     supervised.args(["--pdeathsig", "KILL"]).arg(program);
-    match start(supervised) {
+    let child = match start(supervised) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => start(Command::new(program)),
         result => result,
-    }
+    }?;
+    Ok(Supervised { child })
+}
+
+#[cfg(target_os = "windows")]
+fn start_supervised(
+    program: &Path,
+    start: impl Fn(Command) -> io::Result<Child>,
+) -> io::Result<Supervised> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::process::CommandExt as _;
+
+    /// Keeps a console window from appearing.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut limits = win32job::ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
+    let mut command = Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    let child = start(command)?;
+    job.assign_process(child.as_raw_handle() as isize)
+        .map_err(io::Error::other)?;
+    Ok(Supervised { child, _job: job })
+}
+
+#[cfg(target_os = "macos")]
+fn start_supervised(
+    program: &Path,
+    start: impl Fn(Command) -> io::Result<Child>,
+) -> io::Result<Supervised> {
+    // There is no such mechanism here, so a crash leaves the program behind.
+    let child = start(Command::new(program))?;
+    Ok(Supervised { child })
 }
 
 fn free_port() -> io::Result<u16> {
@@ -156,6 +207,6 @@ fn free_port() -> io::Result<u16> {
 
 fn random_key() -> io::Result<String> {
     let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }

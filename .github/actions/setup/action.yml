@@ -5,6 +5,7 @@ runs:
   using: composite
   steps:
     - name: Install libraries
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         sudo apt-get update
@@ -12,6 +13,24 @@ runs:
           clang cmake glslc libclang-dev libfontconfig-dev libpipewire-0.3-dev \
           libvulkan-dev libwayland-dev libxcb1-dev libxkbcommon-dev \
           libxkbcommon-x11-dev pkg-config
+    - name: Install the Vulkan SDK
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $version = "1.4.370.0"
+        $sha256 = "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
+        $installer = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+        curl.exe --proto "=https" --retry 3 -sSfL -o $installer "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan_sdk.exe"
+        if ((Get-FileHash $installer).Hash -ne $sha256) { throw "The Vulkan SDK has the wrong checksum" }
+        $root = "C:\VulkanSDK\$version"
+        $arguments = "--root", $root, "--accept-licenses", "--default-answer", "--confirm-command", "install"
+        $process = Start-Process $installer $arguments -Wait -PassThru
+        if ($process.ExitCode) { throw "The Vulkan SDK could not be installed" }
+        "VULKAN_SDK=$root" >> $env:GITHUB_ENV
+        "$root\Bin" >> $env:GITHUB_PATH
+        "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_ENV
+        # The build of whisper.cpp has paths that are too long for Windows otherwise.
+        "CARGO_TARGET_DIR=C:\target" >> $env:GITHUB_ENV
     - name: Install Rust
       shell: bash
       # The version comes from rust-toolchain.toml.
@@ -19,6 +38,7 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
+        workspaces: ". -> ${{ runner.os == 'Windows' && 'C:\target' || 'target' }}"
     - name: Restore the libraries of sherpa-onnx
       shell: bash
       # Its build script downloads them to a folder of its own. The cache empties that

@@ -23,12 +23,9 @@ use gpui_kit::{
     WindowBounds, WindowOptions, actions, div, px, size, svg,
 };
 
-use tracing::warn;
-
 pub use self::assets::Assets;
 use self::setup::{ModelsReady, Setup};
 use self::workspace::Workspace;
-use crate::desktop;
 use crate::models::ModelStore;
 use crate::settings::{Appearance, Settings, TextSize};
 
@@ -156,10 +153,11 @@ impl Tuuwa {
     pub fn new(models: ModelStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         apply_appearance(&settings, window, cx);
+        #[cfg(target_os = "linux")]
         if settings.shows_in_menu
-            && let Err(error) = desktop::add_to_menu()
+            && let Err(error) = crate::desktop::add_to_menu()
         {
-            warn!("could not add Tuuwa to the application menu: {error:#}");
+            tracing::warn!("could not add Tuuwa to the application menu: {error:#}");
         }
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
             update_theme(window, cx);

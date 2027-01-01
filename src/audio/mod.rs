@@ -1,12 +1,18 @@
 //! Discovering and capturing audio from applications, microphones and outputs.
 
+#[cfg(target_os = "linux")]
 mod pipewire;
 mod source;
+#[cfg(target_os = "windows")]
+mod wasapi;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
 pub use self::pipewire::AudioService;
 pub use self::source::{AudioSource, SourceId, SourceKind};
+#[cfg(target_os = "windows")]
+pub use self::wasapi::AudioService;
 
 /// Sample rate of all audio handed to the speech pipeline.
 pub const SAMPLE_RATE: u32 = 16_000;

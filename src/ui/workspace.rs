@@ -37,6 +37,7 @@ use super::pickers::{
 use super::settings::{SettingsEvent, SettingsPage};
 use super::{GoBack, NewConversation, raised};
 use crate::audio::{AudioEvent, AudioService, AudioSource, SourceId, SourceKind, Track};
+#[cfg(target_os = "linux")]
 use crate::desktop;
 use crate::history::{Conversation, ConversationId, Library};
 use crate::language::Language;
@@ -716,13 +717,15 @@ impl Workspace {
             ))),
             Updating::Installed(path) => {
                 let path = path.clone();
-                bar.child(text("The update is installed.".into())).child(
+                bar.child(text("The update is ready.".into())).child(
                     button("restart", "Restart Tuuwa")
                         .primary()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save();
-                            cx.set_restart_path(path.clone());
-                            cx.restart();
+                            if let Err(error) = update::restart(&path, cx) {
+                                this.problem = Some(format!("{error:#}").into());
+                                cx.notify();
+                            }
                         })),
                 )
             }
@@ -752,6 +755,7 @@ impl Workspace {
         if (settings.appearance, settings.text_size) != (last.appearance, last.text_size) {
             super::apply_appearance(settings, window, cx);
         }
+        #[cfg(target_os = "linux")]
         if self.settings.shows_in_menu != last.shows_in_menu {
             let result = if self.settings.shows_in_menu {
                 desktop::add_to_menu()

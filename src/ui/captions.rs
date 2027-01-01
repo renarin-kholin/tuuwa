@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+#[cfg(target_os = "linux")]
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, LayerShellOptions};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, AsyncApp, Bounds, Context, CursorStyle, DisplayId, Entity, FontWeight, Hsla,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Result, Role, Size, Subscription,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, black, div,
-    hsla, point, px, size, white,
+    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowOptions, black, div, hsla, point, px, size, white,
 };
+#[cfg(target_os = "linux")]
 use tracing::warn;
 
 use super::APP_ID;
@@ -61,6 +63,7 @@ pub struct Captions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// As a part of an overlay that covers the screen.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     Overlay,
     /// As an ordinary window, on desktops without overlays.
     Popup,
@@ -87,43 +90,40 @@ pub async fn open(
             })
         })
     };
-    let overlay = open(cx, Kind::Overlay);
-    match overlay.await {
-        Ok(window) => Ok(window.into()),
-        Err(error) => {
-            // X11 and GNOME do not know overlays, but keep popups above other windows.
-            warn!("could not open an overlay, using a popup instead: {error:#}");
-            Ok(open(cx, Kind::Popup).await?.into())
-        }
+    #[cfg(target_os = "linux")]
+    match open(cx, Kind::Overlay).await {
+        Ok(window) => return Ok(window.into()),
+        // X11 and GNOME do not know overlays, but keep popups above other windows.
+        Err(error) => warn!("could not open an overlay, using a popup instead: {error:#}"),
     }
+    Ok(open(cx, Kind::Popup).await?.into())
 }
 
 fn window_options(kind: Kind, screen: Screen) -> WindowOptions {
-    let (window_kind, bounds) = match kind {
-        Kind::Overlay => (
-            WindowKind::LayerShell(LayerShellOptions {
-                namespace: format!("{APP_ID}-captions"),
-                anchor: Anchor::all(),
-                // Cover panels as well, instead of leaving room for them.
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::None,
-                ..LayerShellOptions::default()
-            }),
-            Bounds {
-                origin: Point::default(),
-                size: screen.size,
-            },
-        ),
-        Kind::Popup => (
-            WindowKind::PopUp,
-            Bounds {
-                origin: point(
-                    (screen.size.width - MAX_SIZE.width) / 2.,
-                    screen.size.height * 0.9 - MAX_SIZE.height,
-                ),
-                size: MAX_SIZE,
-            },
-        ),
+    let bounds = match kind {
+        Kind::Overlay => Bounds {
+            origin: Point::default(),
+            size: screen.size,
+        },
+        Kind::Popup => Bounds {
+            origin: point(
+                (screen.size.width - MAX_SIZE.width) / 2.,
+                screen.size.height * 0.9 - MAX_SIZE.height,
+            ),
+            size: MAX_SIZE,
+        },
+    };
+    let window_kind = match kind {
+        #[cfg(target_os = "linux")]
+        Kind::Overlay => WindowKind::LayerShell(LayerShellOptions {
+            namespace: format!("{APP_ID}-captions"),
+            anchor: Anchor::all(),
+            // Cover panels as well, instead of leaving room for them.
+            exclusive_zone: Some(px(-1.)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..LayerShellOptions::default()
+        }),
+        _ => WindowKind::PopUp,
     };
     WindowOptions {
         app_id: Some(APP_ID.into()),
@@ -223,11 +223,13 @@ impl Captions {
     }
 
     fn layout(&self, window: &Window, cx: &Context<Self>) -> Layout {
-        let place = match (self.kind, self.moving) {
+        let place = match self.kind {
             // The window itself is moved.
-            (Kind::Popup, _) => CaptionPlace { x: 0.5, y: 1. },
-            (Kind::Overlay, Some((place, _))) => place,
-            (Kind::Overlay, None) => self.workspace.read(cx).settings().caption_place,
+            Kind::Popup => CaptionPlace { x: 0.5, y: 1. },
+            Kind::Overlay => match self.moving {
+                Some((place, _)) => place,
+                None => self.workspace.read(cx).settings().caption_place,
+            },
         };
         Layout::new(place, window.viewport_size())
     }
@@ -318,6 +320,10 @@ impl Captions {
             .child(
                 button("Drag to move", IconName::GripVertical)
                     .cursor(cursor)
+                    // Windows moves the window itself when this is dragged.
+                    .when(self.kind == Kind::Popup, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::start_moving)),
             )
             .child(
