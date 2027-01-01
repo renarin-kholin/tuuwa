@@ -20,7 +20,13 @@ pub const FRAME: usize = 160;
 pub type Activity = [f32; MAX_SPEAKERS];
 
 /// The runtime that the other speech models bring along.
-const RUNTIME: &str = "libonnxruntime.so";
+const RUNTIME: &str = if cfg!(target_os = "windows") {
+    "onnxruntime.dll"
+} else if cfg!(target_os = "macos") {
+    "@rpath/libonnxruntime.dylib"
+} else {
+    "libonnxruntime.so"
+};
 const THREADS: usize = 4;
 
 const FFT: usize = 512;

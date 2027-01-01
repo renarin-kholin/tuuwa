@@ -22,13 +22,12 @@ use gpui_kit::{
     Action, App, Context, Entity, Global, Hsla, KeyBinding, Pixels, Size, Subscription, Window,
     WindowBounds, WindowOptions, actions, div, px, size, svg,
 };
-
-use tracing::warn;
+#[cfg(target_os = "macos")]
+use gpui_kit::{Menu, MenuItem};
 
 pub use self::assets::Assets;
 use self::setup::{ModelsReady, Setup};
 use self::workspace::Workspace;
-use crate::desktop;
 use crate::models::ModelStore;
 use crate::settings::{Appearance, Settings, TextSize};
 
@@ -45,17 +44,51 @@ actions!(
         GoBack,
     ]
 );
+#[cfg(target_os = "macos")]
+actions!(tuuwa, [Quit]);
 
-/// The same shortcuts that other applications use for these.
+/// The same shortcuts that other applications use for these, with Command on a Mac and
+/// Control elsewhere.
 fn key_bindings() -> [KeyBinding; 6] {
+    macro_rules! key {
+        ($key:literal) => {
+            if cfg!(target_os = "macos") {
+                concat!("cmd-", $key)
+            } else {
+                concat!("ctrl-", $key)
+            }
+        };
+    }
     [
-        KeyBinding::new("ctrl-b", ToggleHistory, None),
-        KeyBinding::new("ctrl-f", SearchHistory, None),
-        KeyBinding::new("ctrl-shift-c", ToggleCaptions, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-n", NewConversation, None),
+        KeyBinding::new(key!("b"), ToggleHistory, None),
+        KeyBinding::new(key!("f"), SearchHistory, None),
+        KeyBinding::new(key!("shift-c"), ToggleCaptions, None),
+        KeyBinding::new(key!(","), OpenSettings, None),
+        KeyBinding::new(key!("n"), NewConversation, None),
         KeyBinding::new("escape", GoBack, None),
     ]
+}
+
+/// Adds what every application on a Mac has at the top of the screen.
+#[cfg(target_os = "macos")]
+fn add_menu_bar(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([
+        Menu::new("Tuuwa").items([
+            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Tuuwa", Quit),
+        ]),
+        Menu::new("Conversation").items([
+            MenuItem::action("New", NewConversation),
+            MenuItem::action("Search", SearchHistory),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Conversations", ToggleHistory),
+            MenuItem::action("Captions", ToggleCaptions),
+        ]),
+    ]);
 }
 
 /// Runs the application until its window is closed.
@@ -63,6 +96,8 @@ pub fn run(models: ModelStore) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys(key_bindings());
+        #[cfg(target_os = "macos")]
+        add_menu_bar(cx);
         gpui_kit::open_window(window_options(cx), cx, |window, cx| {
             // Captions may still be open, but are of no use on their own.
             let main_window = window.window_handle().window_id();
@@ -156,10 +191,11 @@ impl Tuuwa {
     pub fn new(models: ModelStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         apply_appearance(&settings, window, cx);
+        #[cfg(target_os = "linux")]
         if settings.shows_in_menu
-            && let Err(error) = desktop::add_to_menu()
+            && let Err(error) = crate::desktop::add_to_menu()
         {
-            warn!("could not add Tuuwa to the application menu: {error:#}");
+            tracing::warn!("could not add Tuuwa to the application menu: {error:#}");
         }
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
             update_theme(window, cx);
@@ -247,6 +283,8 @@ impl Tuuwa {
         };
         let (shows_history, shows_captions, shows_settings) = workspace.read(cx).open_parts();
         let button = |id: &'static str, icon| Button::new(id).ghost().small().icon(icon);
+        // On Windows, clicks move the window wherever the title bar is not covered.
+        let covered = || h_flex().occlude();
         TitleBar::new().child(
             h_flex()
                 .w_full()
@@ -257,18 +295,20 @@ impl Tuuwa {
                         .gap_3()
                         .when(!shows_settings, |this| {
                             this.child(
-                                button("history", IconName::PanelLeft)
-                                    .tooltip_with_action("Conversations", &ToggleHistory, None)
-                                    .toggled(shows_history)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(ToggleHistory), cx);
-                                    }),
+                                covered().child(
+                                    button("history", IconName::PanelLeft)
+                                        .tooltip_with_action("Conversations", &ToggleHistory, None)
+                                        .toggled(shows_history)
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(ToggleHistory), cx);
+                                        }),
+                                ),
                             )
                         })
                         .child(brand(cx)),
                 )
                 .child(
-                    h_flex()
+                    covered()
                         .gap_1()
                         .child(
                             button("captions", IconName::Captions)
@@ -359,6 +399,12 @@ mod tests {
     use gpui_kit::HeadlessAppContext;
 
     use super::*;
+
+    #[test]
+    fn shortcuts_are_valid() {
+        // Creating an invalid one panics.
+        assert!(!key_bindings().is_empty());
+    }
 
     #[test]
     fn windows_fit_the_screen() {

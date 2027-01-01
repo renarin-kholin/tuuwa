@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use bzip2::read::BzDecoder;
+#[cfg(not(target_os = "windows"))]
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -29,7 +30,27 @@ const SPEAKERS: &str = "sherpa-onnx-nemotron-3-diarization-int8-2026-12-21";
 const SPEAKERS_ARCHIVE: &str = "sherpa-onnx-nemotron-3-diarization-int8.tar.bz2";
 /// The llama.cpp release that runs the translation model, and its archive.
 const LLAMA: &str = "llama-b13870";
-const LLAMA_ARCHIVE: &str = "llama-b13870.tar.gz";
+#[cfg(target_os = "linux")]
+const LLAMA_ARCHIVE: ModelFile = ModelFile {
+    path: "llama-b13870.tar.gz",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13870/llama-b13870-bin-ubuntu-vulkan-x64.tar.gz",
+    size: 33_146_214,
+    sha256: "c5e8799cfecb7e3fa076fb75a57bf6193a3c26d29310ee4872edb5c12a35fc5e",
+};
+#[cfg(target_os = "windows")]
+const LLAMA_ARCHIVE: ModelFile = ModelFile {
+    path: "llama-b13870.zip",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13870/llama-b13870-bin-win-vulkan-x64.zip",
+    size: 31_271_441,
+    sha256: "ce28eebea560b5de814cd3903dda94706b51c78361637384a6e1835f89f674ff",
+};
+#[cfg(target_os = "macos")]
+const LLAMA_ARCHIVE: ModelFile = ModelFile {
+    path: "llama-b13870.tar.gz",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13870/llama-b13870-bin-macos-arm64.tar.gz",
+    size: 17_997_380,
+    sha256: "553fb70d69e2736aaf976ddadfcd1872d8d01bbd1059b525c0afd45767988c27",
+};
 
 /// What is needed whichever models the user chooses.
 static COMMON_FILES: &[ModelFile] = &[
@@ -45,12 +66,7 @@ static COMMON_FILES: &[ModelFile] = &[
         size: 67_813_246,
         sha256: "cbc655c4bead88b20d4b229b84db6084631a1699170d3c8c5ea38bfa3e5ccf53",
     },
-    ModelFile {
-        path: LLAMA_ARCHIVE,
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13870/llama-b13870-bin-ubuntu-vulkan-x64.tar.gz",
-        size: 33_146_214,
-        sha256: "c5e8799cfecb7e3fa076fb75a57bf6193a3c26d29310ee4872edb5c12a35fc5e",
-    },
+    LLAMA_ARCHIVE,
 ];
 
 /// The models that turn speech into text.
@@ -208,7 +224,10 @@ impl ModelStore {
 
     /// The program that runs the translation model.
     pub fn llama_server(&self) -> PathBuf {
-        self.root.join(LLAMA).join("llama-server")
+        self.root
+            .join(LLAMA)
+            .join("llama-server")
+            .with_extension(std::env::consts::EXE_EXTENSION)
     }
 
     /// Whether everything for `choice` is in place. Files only get their final name
@@ -275,8 +294,7 @@ impl ModelStore {
             progress(completed);
         }
         if !self.llama_server().exists() {
-            let archive = File::open(self.root.join(LLAMA_ARCHIVE))?;
-            self.unpack(GzDecoder::new(archive), LLAMA)?;
+            self.unpack_llama()?;
         }
         if !self.speakers().exists() {
             let archive = File::open(self.root.join(SPEAKERS_ARCHIVE))?;
@@ -285,13 +303,36 @@ impl ModelStore {
         Ok(())
     }
 
+    #[cfg(not(target_os = "windows"))]
+    fn unpack_llama(&self) -> Result<()> {
+        let archive = File::open(self.root.join(LLAMA_ARCHIVE.path))?;
+        self.unpack(GzDecoder::new(archive), LLAMA)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn unpack_llama(&self) -> Result<()> {
+        let archive = File::open(self.root.join(LLAMA_ARCHIVE.path))?;
+        let temporary = self.fresh_directory()?;
+        // Unlike the others, this archive has no directory of its own.
+        zip::ZipArchive::new(archive)?
+            .extract(&temporary)
+            .with_context(|| format!("could not unpack {LLAMA}"))?;
+        fs::rename(temporary, self.root.join(LLAMA))?;
+        Ok(())
+    }
+
+    /// Where to unpack archives first, so that an interruption leaves nothing half done.
+    fn fresh_directory(&self) -> Result<PathBuf> {
+        let directory = self.root.join("unpacking");
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        Ok(directory)
+    }
+
     /// Unpacks an archive that contains a single `directory`.
     fn unpack(&self, archive: impl Read, directory: &str) -> Result<()> {
-        // Unpack elsewhere first, so that an interruption leaves nothing half done.
-        let temporary = self.root.join("unpacking");
-        if temporary.exists() {
-            fs::remove_dir_all(&temporary)?;
-        }
+        let temporary = self.fresh_directory()?;
         tar::Archive::new(archive)
             .unpack(&temporary)
             .with_context(|| format!("could not unpack {directory}"))?;
@@ -304,10 +345,11 @@ impl ModelStore {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
+    #[cfg(unix)]
+    use flate2::{Compression, write::GzEncoder};
 
     use super::*;
 
@@ -324,11 +366,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const CONTENT: &[u8] = b"0123456789";
 
     /// A store in a fresh directory that is deleted afterwards.
+    #[cfg(unix)]
     struct TemporaryStore(ModelStore);
 
+    #[cfg(unix)]
     impl TemporaryStore {
         fn new(name: &str) -> Self {
             let id = std::process::id();
@@ -338,12 +383,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TemporaryStore {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.root);
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn llama_is_unpacked_ready_to_run() {
         let store = TemporaryStore::new("unpack");

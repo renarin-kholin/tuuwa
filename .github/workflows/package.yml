@@ -25,3 +25,58 @@ jobs:
           path: dist/Tuuwa-x86_64.AppImage
           if-no-files-found: error
           retention-days: 14
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: packaging/windows.ps1 dist
+        shell: pwsh
+      - name: Check that it installs and starts
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $setup = Start-Process dist/Tuuwa-x86_64-setup.exe "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
+          # Unlike -Wait, this does not wait for Tuuwa, which the installer starts.
+          $setup.WaitForExit()
+          if ($setup.ExitCode) { throw "The installer failed" }
+          # The installer starts it, so this fails if the app has crashed in the meantime.
+          Start-Sleep 10
+          Stop-Process -Name tuuwa
+          $version = & "$env:LOCALAPPDATA\Programs\Tuuwa\tuuwa.exe" --version | Out-String
+          if ($version -notmatch "^tuuwa \d") { throw "Tuuwa does not start: $version" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/Tuuwa-x86_64-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: packaging/macos.sh dist
+      - name: Check that it starts
+        timeout-minutes: 5
+        run: |
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/tuuwa" dist/Tuuwa-arm64.dmg
+          "$RUNNER_TEMP/tuuwa/Tuuwa.app/Contents/MacOS/tuuwa" --version
+          "$RUNNER_TEMP/tuuwa/Tuuwa.app/Contents/MacOS/tuuwa" &
+          sleep 10
+          # Fails if the app has crashed in the meantime.
+          kill $!
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: dist/Tuuwa-arm64.dmg
+          if-no-files-found: error
+          retention-days: 14

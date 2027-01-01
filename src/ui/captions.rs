@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+#[cfg(target_os = "linux")]
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, LayerShellOptions};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, AsyncApp, Bounds, Context, CursorStyle, DisplayId, Entity, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Result, Role, Size, Subscription,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, black, div,
-    hsla, point, px, size, white,
+    AnyElement, AnyWindowHandle, AsyncApp, Bounds, Context, CursorStyle, DisplayId, Entity,
+    FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Result, Role,
+    Size, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowKind, WindowOptions, black, div, hsla, point, px, size, white,
 };
+#[cfg(target_os = "linux")]
 use tracing::warn;
 
 use super::APP_ID;
@@ -29,6 +31,11 @@ const MAX_SIZE: Size<Pixels> = size(px(960.), px(240.));
 /// Large enough to hit without aiming, as the text around it lets clicks through.
 const BUTTON: Pixels = px(34.);
 const BUTTONS: usize = 3;
+const POPUP_WIDTH: Pixels = px(720.);
+/// Lines of text that fit into a popup.
+const POPUP_LINES: f32 = 3.;
+const POPUP_PADDING: Pixels = px(14.);
+const LINE_HEIGHT: f32 = 1.35;
 /// How often to check whether captions are outdated.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the buttons can be seen after opening, even if nobody speaks.
@@ -61,8 +68,10 @@ pub struct Captions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// As a part of an overlay that covers the screen.
+    #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
     Overlay,
-    /// As an ordinary window, on desktops without overlays.
+    /// As a bar of their own, on desktops without overlays. Those add a frame and a
+    /// shadow to every window, so all of it is filled.
     Popup,
 }
 
@@ -82,55 +91,73 @@ pub async fn open(
     let open = |cx: &mut AsyncApp, kind| {
         let workspace = workspace.clone();
         cx.update(|cx| {
-            cx.open_window(window_options(kind, screen), move |_, cx| {
+            let text = workspace.read(cx).settings().caption_size;
+            cx.open_window(window_options(kind, screen, text), move |_, cx| {
                 cx.new(|cx| Captions::new(workspace, kind, cx))
             })
         })
     };
-    let overlay = open(cx, Kind::Overlay);
-    match overlay.await {
-        Ok(window) => Ok(window.into()),
-        Err(error) => {
-            // X11 and GNOME do not know overlays, but keep popups above other windows.
-            warn!("could not open an overlay, using a popup instead: {error:#}");
-            Ok(open(cx, Kind::Popup).await?.into())
-        }
+    #[cfg(target_os = "linux")]
+    match open(cx, Kind::Overlay).await {
+        Ok(window) => return Ok(window.into()),
+        // X11 and GNOME do not know overlays, but keep popups above other windows.
+        Err(error) => warn!("could not open an overlay, using a popup instead: {error:#}"),
+    }
+    Ok(open(cx, Kind::Popup).await?.into())
+}
+
+fn font_size(size: TextSize) -> Pixels {
+    match size {
+        TextSize::Small => px(16.),
+        TextSize::Medium => px(21.),
+        TextSize::Large => px(28.),
     }
 }
 
-fn window_options(kind: Kind, screen: Screen) -> WindowOptions {
-    let (window_kind, bounds) = match kind {
-        Kind::Overlay => (
-            WindowKind::LayerShell(LayerShellOptions {
-                namespace: format!("{APP_ID}-captions"),
-                anchor: Anchor::all(),
-                // Cover panels as well, instead of leaving room for them.
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::None,
-                ..LayerShellOptions::default()
-            }),
-            Bounds {
-                origin: Point::default(),
-                size: screen.size,
-            },
-        ),
-        Kind::Popup => (
-            WindowKind::PopUp,
+/// The size of the bar, which stays the same however much is said.
+pub fn popup_size(text: TextSize) -> Size<Pixels> {
+    let text = font_size(text) * LINE_HEIGHT * POPUP_LINES;
+    size(POPUP_WIDTH, text + POPUP_PADDING * 2.)
+}
+
+fn window_options(kind: Kind, screen: Screen, text: TextSize) -> WindowOptions {
+    let bounds = match kind {
+        Kind::Overlay => Bounds {
+            origin: Point::default(),
+            size: screen.size,
+        },
+        Kind::Popup => {
+            let size = popup_size(text);
             Bounds {
                 origin: point(
-                    (screen.size.width - MAX_SIZE.width) / 2.,
-                    screen.size.height * 0.9 - MAX_SIZE.height,
+                    (screen.size.width - size.width) / 2.,
+                    screen.size.height * 0.9 - size.height,
                 ),
-                size: MAX_SIZE,
-            },
-        ),
+                size,
+            }
+        }
+    };
+    let window_kind = match kind {
+        #[cfg(target_os = "linux")]
+        Kind::Overlay => WindowKind::LayerShell(LayerShellOptions {
+            namespace: format!("{APP_ID}-captions"),
+            anchor: Anchor::all(),
+            // Cover panels as well, instead of leaving room for them.
+            exclusive_zone: Some(px(-1.)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..LayerShellOptions::default()
+        }),
+        _ => WindowKind::PopUp,
     };
     WindowOptions {
         app_id: Some(APP_ID.into()),
         titlebar: None,
         display_id: screen.display,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: match kind {
+            Kind::Overlay => WindowBackgroundAppearance::Transparent,
+            Kind::Popup => WindowBackgroundAppearance::Opaque,
+        },
         focus: false,
         kind: window_kind,
         ..WindowOptions::default()
@@ -223,11 +250,9 @@ impl Captions {
     }
 
     fn layout(&self, window: &Window, cx: &Context<Self>) -> Layout {
-        let place = match (self.kind, self.moving) {
-            // The window itself is moved.
-            (Kind::Popup, _) => CaptionPlace { x: 0.5, y: 1. },
-            (Kind::Overlay, Some((place, _))) => place,
-            (Kind::Overlay, None) => self.workspace.read(cx).settings().caption_place,
+        let place = match self.moving {
+            Some((place, _)) => place,
+            None => self.workspace.read(cx).settings().caption_place,
         };
         Layout::new(place, window.viewport_size())
     }
@@ -290,7 +315,7 @@ impl Captions {
         }
     }
 
-    fn render_buttons(&self, layout: Layout, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_buttons(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let button = |label: &'static str, icon: IconName| {
             h_flex()
                 .id(label)
@@ -308,16 +333,16 @@ impl Captions {
             CursorStyle::OpenHand
         };
         h_flex()
-            .absolute()
-            .left(layout.buttons.left())
-            .top(layout.buttons.top())
             .rounded_md()
             .overflow_hidden()
-            .bg(black().opacity(0.6))
             .text_color(white().opacity(0.8))
             .child(
                 button("Drag to move", IconName::GripVertical)
                     .cursor(cursor)
+                    // Windows moves the window itself when this is dragged.
+                    .when(self.kind == Kind::Popup, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::start_moving)),
             )
             .child(
@@ -343,18 +368,25 @@ impl Captions {
 
 impl Render for Captions {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.kind {
+            Kind::Overlay => self.render_overlay(window, cx).into_any_element(),
+            Kind::Popup => self.render_popup(window, cx).into_any_element(),
+        }
+    }
+}
+
+impl Captions {
+    fn render_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let layout = self.layout(window, cx);
-        let captions = self.workspace.read(cx).captions();
+        let captions = self.workspace.read(cx).captions(false);
         let is_moving = self.moving.is_some();
         self.is_visible = self.is_new || is_moving || !captions.is_empty();
         self.update_input_region(self.is_visible.then_some(layout.buttons), window);
 
-        let text_size = match self.workspace.read(cx).settings().caption_size {
-            TextSize::Small => px(16.),
-            TextSize::Medium => px(21.),
-            TextSize::Large => px(28.),
-        };
-        let is_empty = captions.is_empty();
         let area = v_flex()
             .absolute()
             .left(layout.area.left())
@@ -371,15 +403,15 @@ impl Render for Captions {
             })
             // Keep clear of the buttons.
             .px(BUTTON * BUTTONS as f32 + px(12.))
-            .text_size(text_size)
-            .line_height(text_size * 1.35)
-            .text_color(white())
-            .when(is_empty, |this| {
-                this.child(caption_box().child("Captions appear here when someone speaks."))
-            })
-            .when(!is_empty, |this| {
-                this.child(caption_box().children(captions.into_iter().map(render_caption)))
-            });
+            .map(|this| self.set_text(this, cx))
+            .child(
+                caption_box()
+                    .px_4()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(black().opacity(0.78))
+                    .children(render_captions(captions)),
+            );
         div()
             .relative()
             .size_full()
@@ -389,8 +421,56 @@ impl Render for Captions {
                 cx.listener(|this, _, _, cx| this.finish_moving(cx)),
             )
             .when(self.is_visible, |this| {
-                this.child(area).child(self.render_buttons(layout, cx))
+                this.child(area).child(
+                    self.render_buttons(cx)
+                        .absolute()
+                        .left(layout.buttons.left())
+                        .top(layout.buttons.top())
+                        .bg(black().opacity(0.6)),
+                )
             })
+    }
+
+    fn render_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        // An empty bar would only be in the way, so it keeps what was said last.
+        let captions = self.workspace.read(cx).captions(true);
+        let size = popup_size(self.workspace.read(cx).settings().caption_size);
+        if window.viewport_size().height != size.height {
+            window.resize(size);
+        }
+        h_flex()
+            .size_full()
+            .items_start()
+            .gap_2()
+            .bg(hsla(0., 0., 0.1, 1.))
+            .child(
+                v_flex()
+                    .id("text")
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .py(POPUP_PADDING)
+                    .pl(POPUP_PADDING * 1.5)
+                    .justify_end()
+                    .map(|this| self.set_text(this, cx))
+                    // The handle is small, so the text can be dragged as well.
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_moving))
+                    .child(caption_box().w_full().children(render_captions(captions))),
+            )
+            .child(self.render_buttons(cx).m_1())
+    }
+
+    fn set_text<E: Styled>(&self, element: E, cx: &Context<Self>) -> E {
+        let size = font_size(self.workspace.read(cx).settings().caption_size);
+        element
+            .text_size(size)
+            .line_height(size * LINE_HEIGHT)
+            .text_color(white())
     }
 }
 
@@ -402,10 +482,17 @@ fn caption_box() -> gpui_kit::Div {
         .overflow_hidden()
         .justify_end()
         .gap_1()
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .bg(black().opacity(0.78))
+}
+
+fn render_captions(captions: Vec<Caption>) -> Vec<AnyElement> {
+    if captions.is_empty() {
+        let hint = div().child("Captions appear here when someone speaks.");
+        return vec![hint.into_any_element()];
+    }
+    captions
+        .into_iter()
+        .map(|caption| render_caption(caption).into_any_element())
+        .collect()
 }
 
 fn render_caption(caption: Caption) -> impl IntoElement {

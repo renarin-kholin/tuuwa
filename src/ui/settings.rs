@@ -419,18 +419,21 @@ impl SettingsPage {
 
     fn render_application(&self, cx: &mut Context<Self>) -> impl IntoElement {
         group(cx)
-            .child(row(
-                "Show in the application menu",
-                "Also gives the window its icon.",
-                Switch::new("menu")
-                    .checked(self.settings.shows_in_menu)
-                    .accessibility_label("Show in the application menu")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        let checked = *checked;
-                        this.change(|settings| settings.shows_in_menu = checked, cx);
-                    })),
-                cx,
-            ))
+            // Elsewhere, the installer takes care of that.
+            .when(cfg!(target_os = "linux"), |this| {
+                this.child(row(
+                    "Show in the application menu",
+                    "Also gives the window its icon.",
+                    Switch::new("menu")
+                        .checked(self.settings.shows_in_menu)
+                        .accessibility_label("Show in the application menu")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let checked = *checked;
+                            this.change(|settings| settings.shows_in_menu = checked, cx);
+                        })),
+                    cx,
+                ))
+            })
             .child(row(
                 "Check for updates",
                 "Asks GitHub for the latest version whenever Tuuwa starts.",

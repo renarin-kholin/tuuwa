@@ -1,0 +1,12 @@
+# By default, whisper.cpp is built for the very processor that builds it, and would crash
+# on others. These are available on practically every computer of the last ten years.
+[env]
+GGML_NATIVE = "OFF"
+GGML_SSE42 = "ON"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_BMI2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+# For Apple chips, all of which have this.
+GGML_CPU_ARM_ARCH = "armv8.4-a+dotprod+fp16"

@@ -62,14 +62,19 @@ impl Setup {
                 this.save_settings();
             }
         });
-        Self {
+        let mut this = Self {
             models,
             state: State::Idle,
             settings,
             has_started: false,
             target_select,
             _subscription: subscription,
+        };
+        // Most Macs take too long with the large models to keep up with speech.
+        if cfg!(target_os = "macos") && this.settings.purpose.is_none() {
+            this.settings.models = this.light_models();
         }
+        this
     }
 
     fn save_settings(&self) {
@@ -115,17 +120,20 @@ impl Setup {
     }
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let options = [
+        let (best, light) = if cfg!(target_os = "macos") {
             (
-                "Best quality",
+                "For Macs with a Pro, Max or Ultra chip and 24 GB of memory.",
+                "Recommended for most Macs. Translates a little less accurately.",
+            )
+        } else {
+            (
                 "Recommended. Needs a graphics card with 8 GB of memory.",
-                ModelChoice::default(),
-            ),
-            (
-                "Light",
                 "For smaller graphics cards. Translates a little less accurately.",
-                self.light_models(),
-            ),
+            )
+        };
+        let options = [
+            ("Best quality", best, ModelChoice::default()),
+            ("Light", light, self.light_models()),
         ];
         h_flex()
             .w_full()

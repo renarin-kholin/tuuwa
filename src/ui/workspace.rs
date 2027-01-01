@@ -37,6 +37,7 @@ use super::pickers::{
 use super::settings::{SettingsEvent, SettingsPage};
 use super::{GoBack, NewConversation, raised};
 use crate::audio::{AudioEvent, AudioService, AudioSource, SourceId, SourceKind, Track};
+#[cfg(target_os = "linux")]
 use crate::desktop;
 use crate::history::{Conversation, ConversationId, Library};
 use crate::language::Language;
@@ -716,13 +717,15 @@ impl Workspace {
             ))),
             Updating::Installed(path) => {
                 let path = path.clone();
-                bar.child(text("The update is installed.".into())).child(
+                bar.child(text("The update is ready.".into())).child(
                     button("restart", "Restart Tuuwa")
                         .primary()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save();
-                            cx.set_restart_path(path.clone());
-                            cx.restart();
+                            if let Err(error) = update::restart(&path, cx) {
+                                this.problem = Some(format!("{error:#}").into());
+                                cx.notify();
+                            }
                         })),
                 )
             }
@@ -752,6 +755,7 @@ impl Workspace {
         if (settings.appearance, settings.text_size) != (last.appearance, last.text_size) {
             super::apply_appearance(settings, window, cx);
         }
+        #[cfg(target_os = "linux")]
         if self.settings.shows_in_menu != last.shows_in_menu {
             let result = if self.settings.shows_in_menu {
                 desktop::add_to_menu()
@@ -1078,8 +1082,9 @@ impl Workspace {
             .map_or_else(|| "Conversation".to_owned(), |source| source.name.clone())
     }
 
-    /// What was just said in the current conversation, the latest last.
-    pub fn captions(&self) -> Vec<Caption> {
+    /// What was just said in the current conversation, the latest last. Finished
+    /// sentences disappear after a while, unless `keeps_latest` is set.
+    pub fn captions(&self, keeps_latest: bool) -> Vec<Caption> {
         let now = self
             .started
             .map(|started| started.instant.elapsed())
@@ -1089,7 +1094,7 @@ impl Workspace {
         let latest = &entries[entries.len().saturating_sub(CAPTION_COUNT)..];
         let finished = latest
             .iter()
-            .filter(|entry| now.saturating_sub(entry.at) < CAPTION_DURATION)
+            .filter(|entry| keeps_latest || now.saturating_sub(entry.at) < CAPTION_DURATION)
             .map(|entry| Caption {
                 speaker: entry.speaker.map(|speaker| transcript.resolve(speaker)),
                 name: transcript.speaker_name(entry.speaker),
@@ -2361,9 +2366,9 @@ mod tests {
         });
         window
             .update(cx, |this, window, cx| {
-                assert!(this.captions().is_empty());
+                assert!(this.captions(true).is_empty());
                 converse(this, window, cx);
-                let captions = this.captions();
+                let captions = this.captions(false);
                 assert_eq!(captions.len(), CAPTION_COUNT + 1);
                 assert_eq!(captions[0].text, "No, thank you. (or: That's fine.)");
                 assert!(captions[2].is_draft);
@@ -2371,7 +2376,8 @@ mod tests {
                 // Only the sentence being spoken stays after a while.
                 let start = this.started.as_mut().unwrap();
                 start.instant = start.instant.checked_sub(CAPTION_DURATION).unwrap();
-                assert_eq!(this.captions().len(), 1);
+                assert_eq!(this.captions(false).len(), 1);
+                assert_eq!(this.captions(true).len(), CAPTION_COUNT + 1);
             })
             .unwrap();
     }
@@ -2502,18 +2508,32 @@ mod tests {
         let workspace = cx
             .update_window(window, |_, window, cx| workspace_of(window, cx))
             .unwrap();
-        let captions = cx
-            .open_window(size(px(960.), px(240.)), |_, cx| {
-                cx.new(|cx| captions::Captions::new(workspace, captions::Kind::Popup, cx))
-            })
-            .unwrap();
-        cx.run_until_parked();
-        cx.capture_screenshot(captions.into())
-            .unwrap()
-            .save(path)
-            .unwrap();
-        cx.update_window(captions.into(), |_, window, _| window.remove_window())
-            .unwrap();
+        for (kind, size, path) in [
+            (
+                captions::Kind::Overlay,
+                size(px(960.), px(240.)),
+                path.to_owned(),
+            ),
+            (
+                captions::Kind::Popup,
+                captions::popup_size(TextSize::Medium),
+                path.replace(".png", "-popup.png"),
+            ),
+        ] {
+            let workspace = workspace.clone();
+            let captions = cx
+                .open_window(size, |_, cx| {
+                    cx.new(|cx| captions::Captions::new(workspace, kind, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(captions.into())
+                .unwrap()
+                .save(path)
+                .unwrap();
+            cx.update_window(captions.into(), |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 
     fn workspace_of(window: &Window, cx: &App) -> Entity<Workspace> {

@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Identifies a source for as long as it exists. Never reused by PipeWire.
+/// Identifies a source for as long as it exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceId(pub(super) u64);
 
@@ -31,6 +31,7 @@ pub enum SourceKind {
 impl SourceKind {
     pub const ALL: [Self; 3] = [Self::Application, Self::Microphone, Self::Output];
 
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn from_media_class(class: &str) -> Option<Self> {
         match class {
             "Stream/Output/Audio" => Some(Self::Application),
@@ -53,6 +54,7 @@ pub struct AudioSource {
 }
 
 impl AudioSource {
+    #[cfg(any(target_os = "linux", test))]
     /// Builds a source from PipeWire node properties, or `None` for other nodes.
     pub(super) fn from_properties<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
         let get = |key| get(key).map(str::trim).filter(|value| !value.is_empty());
@@ -90,6 +92,7 @@ impl AudioSource {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// Audio libraries that report their own name instead of the application's.
 fn is_generic_name(name: &str) -> bool {
     matches!(name, "WEBRTC VoiceEngine" | "Chromium" | "ALSA plug-in")

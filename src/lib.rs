@@ -5,6 +5,7 @@
 //! [`translation`] translates those. [`ui`] ties them together.
 
 pub mod audio;
+#[cfg(target_os = "linux")]
 pub mod desktop;
 pub mod fetch;
 pub mod history;

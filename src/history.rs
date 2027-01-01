@@ -4,6 +4,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -164,20 +165,25 @@ impl Library {
 
     pub fn save(&self, id: &ConversationId, conversation: &Conversation) -> Result<()> {
         let write = || -> Result<()> {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.directory)?;
+            let mut directory = DirBuilder::new();
+            let mut options = OpenOptions::new();
+            // On Windows, the user's own directories are private already.
+            #[cfg(unix)]
+            {
+                directory.mode(0o700);
+                options.mode(0o600);
+            }
+            directory.recursive(true).create(&self.directory)?;
             // Replace the file in one step, so that it is never half written.
             let path = self.path(id);
             let temporary = path.with_extension("tmp");
-            let mut file = OpenOptions::new()
+            let mut file = options
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .mode(0o600)
                 .open(&temporary)?;
             file.write_all(&serde_json::to_vec(conversation)?)?;
+            drop(file);
             fs::rename(temporary, path)?;
             Ok(())
         };
@@ -200,7 +206,6 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::Duration;
 
     use super::*;
@@ -249,8 +254,12 @@ mod tests {
         let id = ConversationId::new(first.started);
         library.save(&id, &first).unwrap();
         assert_eq!(library.load(&id).unwrap(), first);
-        let mode = fs::metadata(library.path(&id)).unwrap().permissions();
-        assert_eq!(mode.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let permissions = fs::metadata(library.path(&id)).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
 
         let second = conversation(2_000, "Good evening");
         let other = ConversationId::new(second.started);
