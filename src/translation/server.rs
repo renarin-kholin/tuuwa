@@ -186,10 +186,22 @@ fn start_supervised(
     let job = win32job::Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
     let mut command = Command::new(program);
     command.creation_flags(CREATE_NO_WINDOW);
+    command.env("PATH", library_path()?);
     let child = start(command)?;
     job.assign_process(child.as_raw_handle() as isize)
         .map_err(io::Error::other)?;
     Ok(Supervised { child, _job: job })
+}
+
+/// Where programs find libraries, starting with those that come with Tuuwa. llama.cpp
+/// needs the C++ runtime as well, which is not part of Windows.
+#[cfg(target_os = "windows")]
+fn library_path() -> io::Result<std::ffi::OsString> {
+    let program = std::env::current_exe()?;
+    let own = program.parent().map(Path::to_owned);
+    let others = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(own.into_iter().chain(std::env::split_paths(&others)))
+        .map_err(io::Error::other)
 }
 
 #[cfg(target_os = "macos")]
