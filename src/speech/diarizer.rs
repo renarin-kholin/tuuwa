@@ -23,7 +23,7 @@ pub type Activity = [f32; MAX_SPEAKERS];
 const RUNTIME: &str = if cfg!(target_os = "windows") {
     "onnxruntime.dll"
 } else if cfg!(target_os = "macos") {
-    "libonnxruntime.dylib"
+    "@rpath/libonnxruntime.dylib"
 } else {
     "libonnxruntime.so"
 };

@@ -44,6 +44,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 whisper-rs = { version = "0.16", features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+flexaudio = "0.8"
 whisper-rs = { version = "0.16", features = ["metal"] }
 
 [build-dependencies]

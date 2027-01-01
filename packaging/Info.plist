@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Tuuwa</string>
+    <key>CFBundleDisplayName</key>
+    <string>Tuuwa</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.renarin-kholin.tuuwa</string>
+    <key>CFBundleExecutable</key>
+    <string>tuuwa</string>
+    <key>CFBundleIconFile</key>
+    <string>icon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>VERSION</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.4</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) 2026 Renarin Kholin</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Tuuwa transcribes and translates what the app you choose is playing. The audio never leaves your Mac.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Tuuwa transcribes and translates what you say. The audio never leaves your Mac.</string>
+</dict>
+</plist>

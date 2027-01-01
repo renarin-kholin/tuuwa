@@ -54,11 +54,19 @@ speakers apart, and subtitles every sentence in your language.
 
 You need:
 
-- Linux on x86-64 with PipeWire, as recent as Ubuntu 24.04, Fedora 40 or Debian 13
-- A GPU with Vulkan support. The best models need about 7 GB of its memory, the light
+- One of these systems:
+  - Linux on x86-64 with PipeWire, as recent as Ubuntu 24.04, Fedora 40 or Debian 13
+  - Windows 11, or Windows 10 version 2004 and later, on x86-64
+  - macOS 14.4 or later on a Mac with an Apple chip
+- On Linux and Windows, a GPU with Vulkan support. The best models need about 7 GB of its memory, the light
   ones about 3 GB. With less, parts of them run on the CPU, which may not keep up with
   live speech.
 - 3 to 6 GB of disk space for the models
+
+When there is a new version, Tuuwa offers to update itself. On macOS, it only tells you
+about it. This can be turned off in the settings.
+
+### Linux
 
 Download `Tuuwa-x86_64.AppImage` from the
 [latest release](https://github.com/renarin-kholin/tuuwa/releases/latest), make it
@@ -69,10 +77,30 @@ chmod +x Tuuwa-x86_64.AppImage
 ./Tuuwa-x86_64.AppImage
 ```
 
-It adds itself to the application menu. When there is a new version, Tuuwa offers to
-update itself. Both can be turned off in the settings.
+It adds itself to the application menu, unless you turn that off in the settings.
 
-To check that a download was built from this repository, use the GitHub CLI:
+### Windows
+
+Download `Tuuwa-x86_64-setup.exe` from the
+[latest release](https://github.com/renarin-kholin/tuuwa/releases/latest) and open it. It
+installs Tuuwa for your user only and needs no administrator. Windows may warn that the
+publisher is unknown, because the installer is not signed. To continue, choose
+**More info** and **Run anyway**.
+
+### macOS
+
+Download `Tuuwa-arm64.dmg` from the
+[latest release](https://github.com/renarin-kholin/tuuwa/releases/latest), open it and drag
+Tuuwa to the applications. The app is not signed by a registered developer, so macOS
+refuses to open it at first. To allow it, try to open it once, then go to **System
+Settings**, **Privacy & Security** and choose **Open Anyway**.
+
+macOS asks for permission when Tuuwa listens to an app or the microphone for the first
+time. After an update, it may ask again.
+
+### Check a download
+
+To check that a file was built from this repository, use the GitHub CLI:
 
 ```sh
 gh attestation verify Tuuwa-x86_64.AppImage --repo renarin-kholin/tuuwa
@@ -81,7 +109,9 @@ gh attestation verify Tuuwa-x86_64.AppImage --repo renarin-kholin/tuuwa
 ### Build from source
 
 This needs [Rust](https://rustup.rs), `cmake`, `clang`, `pkg-config`, `glslc`, and the
-development files for PipeWire, Vulkan and xkbcommon.
+development files for PipeWire, Vulkan and xkbcommon. On Windows, it needs Visual Studio
+with C++, [LLVM](https://llvm.org) and the [Vulkan SDK](https://vulkan.lunarg.com), version
+1.4.363. On macOS, it needs Xcode and `cmake`.
 
 ```sh
 git clone https://github.com/renarin-kholin/tuuwa.git
@@ -117,13 +147,17 @@ close them.
 
 The button at the top left lists earlier conversations. Drag its edge to change its
 width. Conversations are stored in
-`~/.local/share/tuuwa/conversations`, in files that only you can read. **New** starts a
+`~/.local/share/tuuwa/conversations`, or `%APPDATA%\tuuwa\conversations` on Windows and
+`~/Library/Application Support/tuuwa/conversations` on macOS, in files that only you can
+read. **New** starts a
 new conversation and keeps the last one.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-history.png">
   <img src="docs/images/light-history.png" alt="The list of saved conversations next to one of them">
 </picture>
+
+On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 
 | Shortcut                                          | Action                       |
 | ------------------------------------------------- | ---------------------------- |
@@ -141,7 +175,8 @@ new conversation and keeps the last one.
   <img src="docs/images/light-settings.png" alt="The settings, with a list of models to choose from">
 </picture>
 
-Models are stored in `~/.local/share/tuuwa/models`. Set `TUUWA_MODELS_DIR` to keep
+Models are stored in `~/.local/share/tuuwa/models`, `%LOCALAPPDATA%\tuuwa\models`
+on Windows and `~/Library/Application Support/tuuwa/models` on macOS. Set `TUUWA_MODELS_DIR` to keep
 them elsewhere.
 
 ### Limitations
@@ -153,9 +188,10 @@ them elsewhere.
 - Someone new is "Unknown" until they have spoken for about two seconds in total.
 - Switching languages between sentences works, but if it happens without any pause, one
   of the sentences may be missing. Languages mixed within a sentence are often misheard.
-- Captions need a desktop with the `wlr-layer-shell` protocol, such as KDE Plasma, Sway
+- On Linux, captions need a desktop with the `wlr-layer-shell` protocol, such as KDE Plasma, Sway
   or Hyprland, to stay above fullscreen windows. Elsewhere, for example on GNOME, they
-  are an ordinary popup window.
+  are an ordinary popup window. On Windows and macOS,
+  clicks do not go through them.
 - Bosnian, Faroese, Hausa, Lingala, Maori, Occitan, Shona and Yoruba are transcribed
   but not translated.
 
@@ -164,7 +200,7 @@ them elsewhere.
 ```mermaid
 flowchart LR
     source([App, microphone<br>or output]) --> audio
-    audio[audio<br>PipeWire] --> speech[speech<br>Silero, Whisper]
+    audio[audio<br>PipeWire, WASAPI<br>or Core Audio] --> speech[speech<br>Silero, Whisper]
     speech -- audio --> speakers[speakers<br>Nemotron]
     speakers -- who spoke when --> speech
     speech --> transcript[ui<br>transcript]
@@ -231,8 +267,9 @@ TUUWA_SCREENSHOTS=/some/directory cargo test --release screenshots -- --ignored
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org). From
 them, a pull request with the next version and the changelog is kept up to date. Merging
-it builds the AppImage and publishes the release. To build an AppImage yourself, run
-`packaging/appimage.sh`.
+it builds the packages and publishes the release. To build them yourself, run
+`packaging/appimage.sh` on Linux, `packaging/macos.sh` on macOS, or `packaging/windows.ps1`
+on Windows, which also needs [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 The interface is built with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit), with icons from

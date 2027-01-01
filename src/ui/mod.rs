@@ -22,6 +22,8 @@ use gpui_kit::{
     Action, App, Context, Entity, Global, Hsla, KeyBinding, Pixels, Size, Subscription, Window,
     WindowBounds, WindowOptions, actions, div, px, size, svg,
 };
+#[cfg(target_os = "macos")]
+use gpui_kit::{Menu, MenuItem};
 
 pub use self::assets::Assets;
 use self::setup::{ModelsReady, Setup};
@@ -42,17 +44,42 @@ actions!(
         GoBack,
     ]
 );
+#[cfg(target_os = "macos")]
+actions!(tuuwa, [Quit]);
 
-/// The same shortcuts that other applications use for these.
+/// The same shortcuts that other applications use for these, with Command on a Mac and
+/// Control elsewhere.
 fn key_bindings() -> [KeyBinding; 6] {
     [
-        KeyBinding::new("ctrl-b", ToggleHistory, None),
-        KeyBinding::new("ctrl-f", SearchHistory, None),
-        KeyBinding::new("ctrl-shift-c", ToggleCaptions, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-n", NewConversation, None),
+        KeyBinding::new("secondary-b", ToggleHistory, None),
+        KeyBinding::new("secondary-f", SearchHistory, None),
+        KeyBinding::new("secondary-shift-c", ToggleCaptions, None),
+        KeyBinding::new("secondary-,", OpenSettings, None),
+        KeyBinding::new("secondary-n", NewConversation, None),
         KeyBinding::new("escape", GoBack, None),
     ]
+}
+
+/// Adds what every application on a Mac has at the top of the screen.
+#[cfg(target_os = "macos")]
+fn add_menu_bar(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([
+        Menu::new("Tuuwa").items([
+            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Tuuwa", Quit),
+        ]),
+        Menu::new("Conversation").items([
+            MenuItem::action("New", NewConversation),
+            MenuItem::action("Search", SearchHistory),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Conversations", ToggleHistory),
+            MenuItem::action("Captions", ToggleCaptions),
+        ]),
+    ]);
 }
 
 /// Runs the application until its window is closed.
@@ -60,6 +87,8 @@ pub fn run(models: ModelStore) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys(key_bindings());
+        #[cfg(target_os = "macos")]
+        add_menu_bar(cx);
         gpui_kit::open_window(window_options(cx), cx, |window, cx| {
             // Captions may still be open, but are of no use on their own.
             let main_window = window.window_handle().window_id();

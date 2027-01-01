@@ -2,17 +2,21 @@
 
 #[cfg(target_os = "linux")]
 mod pipewire;
+#[cfg(not(target_os = "linux"))]
+mod service;
 mod source;
-#[cfg(target_os = "windows")]
-mod wasapi;
+#[cfg_attr(target_os = "windows", path = "windows.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg(not(target_os = "linux"))]
+mod system;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 pub use self::pipewire::AudioService;
+#[cfg(not(target_os = "linux"))]
+pub use self::service::AudioService;
 pub use self::source::{AudioSource, SourceId, SourceKind};
-#[cfg(target_os = "windows")]
-pub use self::wasapi::AudioService;
 
 /// Sample rate of all audio handed to the speech pipeline.
 pub const SAMPLE_RATE: u32 = 16_000;
