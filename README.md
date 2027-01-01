@@ -193,8 +193,7 @@ to keep them elsewhere.
 - On Linux, captions need a desktop with the `wlr-layer-shell` protocol, such as KDE
   Plasma, Sway or Hyprland, to stay above fullscreen windows. Elsewhere, for example on
   GNOME, they are an ordinary popup window.
-- On Windows and macOS, clicks do not go through the captions to what is below. On
-  Windows 10, a faint frame surrounds them.
+- On Windows and macOS, captions are a bar that shows the last sentences all the time.
 - Bosnian, Faroese, Hausa, Lingala, Maori, Occitan, Shona and Yoruba are transcribed
   but not translated.
 

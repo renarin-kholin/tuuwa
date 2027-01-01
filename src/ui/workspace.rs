@@ -1082,8 +1082,9 @@ impl Workspace {
             .map_or_else(|| "Conversation".to_owned(), |source| source.name.clone())
     }
 
-    /// What was just said in the current conversation, the latest last.
-    pub fn captions(&self) -> Vec<Caption> {
+    /// What was just said in the current conversation, the latest last. Finished
+    /// sentences disappear after a while, unless `keeps_latest` is set.
+    pub fn captions(&self, keeps_latest: bool) -> Vec<Caption> {
         let now = self
             .started
             .map(|started| started.instant.elapsed())
@@ -1093,7 +1094,7 @@ impl Workspace {
         let latest = &entries[entries.len().saturating_sub(CAPTION_COUNT)..];
         let finished = latest
             .iter()
-            .filter(|entry| now.saturating_sub(entry.at) < CAPTION_DURATION)
+            .filter(|entry| keeps_latest || now.saturating_sub(entry.at) < CAPTION_DURATION)
             .map(|entry| Caption {
                 speaker: entry.speaker.map(|speaker| transcript.resolve(speaker)),
                 name: transcript.speaker_name(entry.speaker),
@@ -2365,9 +2366,9 @@ mod tests {
         });
         window
             .update(cx, |this, window, cx| {
-                assert!(this.captions().is_empty());
+                assert!(this.captions(true).is_empty());
                 converse(this, window, cx);
-                let captions = this.captions();
+                let captions = this.captions(false);
                 assert_eq!(captions.len(), CAPTION_COUNT + 1);
                 assert_eq!(captions[0].text, "No, thank you. (or: That's fine.)");
                 assert!(captions[2].is_draft);
@@ -2375,7 +2376,8 @@ mod tests {
                 // Only the sentence being spoken stays after a while.
                 let start = this.started.as_mut().unwrap();
                 start.instant = start.instant.checked_sub(CAPTION_DURATION).unwrap();
-                assert_eq!(this.captions().len(), 1);
+                assert_eq!(this.captions(false).len(), 1);
+                assert_eq!(this.captions(true).len(), CAPTION_COUNT + 1);
             })
             .unwrap();
     }
@@ -2506,18 +2508,32 @@ mod tests {
         let workspace = cx
             .update_window(window, |_, window, cx| workspace_of(window, cx))
             .unwrap();
-        let captions = cx
-            .open_window(size(px(960.), px(240.)), |_, cx| {
-                cx.new(|cx| captions::Captions::new(workspace, captions::Kind::Popup, cx))
-            })
-            .unwrap();
-        cx.run_until_parked();
-        cx.capture_screenshot(captions.into())
-            .unwrap()
-            .save(path)
-            .unwrap();
-        cx.update_window(captions.into(), |_, window, _| window.remove_window())
-            .unwrap();
+        for (kind, size, path) in [
+            (
+                captions::Kind::Overlay,
+                size(px(960.), px(240.)),
+                path.to_owned(),
+            ),
+            (
+                captions::Kind::Popup,
+                captions::popup_size(TextSize::Medium),
+                path.replace(".png", "-popup.png"),
+            ),
+        ] {
+            let workspace = workspace.clone();
+            let captions = cx
+                .open_window(size, |_, cx| {
+                    cx.new(|cx| captions::Captions::new(workspace, kind, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(captions.into())
+                .unwrap()
+                .save(path)
+                .unwrap();
+            cx.update_window(captions.into(), |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 
     fn workspace_of(window: &Window, cx: &App) -> Entity<Workspace> {
