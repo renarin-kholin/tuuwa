@@ -21,7 +21,7 @@ PrivilegesRequired=lowest
 DefaultDirName={autopf}\{#Name}
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-LicenseFile=..\LICENSE
+DisableReadyPage=yes
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#Program}
 WizardStyle=modern
@@ -41,9 +41,11 @@ Name: "{autodesktop}\{#Name}"; Filename: "{app}\{#Program}"; Tasks: desktop
 Name: desktop; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Run]
-Filename: "{app}\{#Program}"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
+; Browsers pass restrictions on to the installers they open, and those would reach Tuuwa
+; and keep it from starting. Explorer starts it without them.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#Program}"""; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
 ; Updates are silent, and continue where the user was.
-Filename: "{app}\{#Program}"; Flags: nowait skipifnotsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#Program}"""; Flags: nowait skipifnotsilent
 
 [UninstallDelete]
 ; The models take several gigabytes and can be downloaded again. Conversations stay.
