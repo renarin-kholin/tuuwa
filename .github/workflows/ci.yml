@@ -3,8 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    # The second one only until support for Windows and macOS is merged.
-    branches: [main, feat/windows]
+    branches: [main]
 
 permissions:
   contents: read
