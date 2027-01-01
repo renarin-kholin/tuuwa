@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/renarin-kholin/tuuwa/compare/v0.1.0...v0.2.0) (2027-01-01)
+
+
+### Features
+
+* support Windows and macOS ([#9](https://github.com/renarin-kholin/tuuwa/issues/9)) ([58d44c3](https://github.com/renarin-kholin/tuuwa/commit/58d44c3ee22248c0100627ddf549d3a7647dc405))
+
 ## 0.1.0 (2026-12-31)
 
 
