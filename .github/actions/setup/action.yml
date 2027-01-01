@@ -17,8 +17,9 @@ runs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        $version = "1.4.370.0"
-        $sha256 = "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
+        # The compiler of 1.4.370 fails on the shaders of whisper.cpp.
+        $version = "1.4.363.0"
+        $sha256 = "94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141"
         $installer = "$env:RUNNER_TEMP\vulkan-sdk.exe"
         curl.exe --proto "=https" --retry 3 -sSfL -o $installer "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan_sdk.exe"
         if ((Get-FileHash $installer).Hash -ne $sha256) { throw "The Vulkan SDK has the wrong checksum" }
