@@ -50,12 +50,21 @@ actions!(tuuwa, [Quit]);
 /// The same shortcuts that other applications use for these, with Command on a Mac and
 /// Control elsewhere.
 fn key_bindings() -> [KeyBinding; 6] {
+    macro_rules! key {
+        ($key:literal) => {
+            if cfg!(target_os = "macos") {
+                concat!("cmd-", $key)
+            } else {
+                concat!("ctrl-", $key)
+            }
+        };
+    }
     [
-        KeyBinding::new("secondary-b", ToggleHistory, None),
-        KeyBinding::new("secondary-f", SearchHistory, None),
-        KeyBinding::new("secondary-shift-c", ToggleCaptions, None),
-        KeyBinding::new("secondary-,", OpenSettings, None),
-        KeyBinding::new("secondary-n", NewConversation, None),
+        KeyBinding::new(key!("b"), ToggleHistory, None),
+        KeyBinding::new(key!("f"), SearchHistory, None),
+        KeyBinding::new(key!("shift-c"), ToggleCaptions, None),
+        KeyBinding::new(key!(","), OpenSettings, None),
+        KeyBinding::new(key!("n"), NewConversation, None),
         KeyBinding::new("escape", GoBack, None),
     ]
 }
@@ -386,6 +395,12 @@ mod tests {
     use gpui_kit::HeadlessAppContext;
 
     use super::*;
+
+    #[test]
+    fn shortcuts_are_valid() {
+        // Creating an invalid one panics.
+        assert!(!key_bindings().is_empty());
+    }
 
     #[test]
     fn windows_fit_the_screen() {

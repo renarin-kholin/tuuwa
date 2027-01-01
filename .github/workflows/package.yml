@@ -41,7 +41,9 @@ jobs:
         run: |
           $setup = Start-Process dist/Tuuwa-x86_64-setup.exe "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
           if ($setup.ExitCode) { throw "The installer failed" }
-          Stop-Process -Name tuuwa -ErrorAction Ignore
+          # The installer starts it, so this fails if the app has crashed in the meantime.
+          Start-Sleep 10
+          Stop-Process -Name tuuwa
           $version = & "$env:LOCALAPPDATA\Programs\Tuuwa\tuuwa.exe" --version | Out-String
           if ($version -notmatch "^tuuwa \d") { throw "Tuuwa does not start: $version" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -64,6 +66,10 @@ jobs:
         run: |
           hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/tuuwa" dist/Tuuwa-arm64.dmg
           "$RUNNER_TEMP/tuuwa/Tuuwa.app/Contents/MacOS/tuuwa" --version
+          "$RUNNER_TEMP/tuuwa/Tuuwa.app/Contents/MacOS/tuuwa" &
+          sleep 10
+          # Fails if the app has crashed in the meantime.
+          kill $!
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
