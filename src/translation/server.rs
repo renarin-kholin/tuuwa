@@ -152,6 +152,8 @@ struct Supervised {
     /// Windows ends all processes of a job once nobody holds it any more.
     #[cfg(target_os = "windows")]
     _job: win32job::Job,
+    #[cfg(target_os = "macos")]
+    _watcher: Watcher,
 }
 
 #[cfg(target_os = "linux")]
@@ -195,9 +197,32 @@ fn start_supervised(
     program: &Path,
     start: impl Fn(Command) -> io::Result<Child>,
 ) -> io::Result<Supervised> {
-    // There is no such mechanism here, so a crash leaves the program behind.
     let child = start(Command::new(program))?;
-    Ok(Supervised { child })
+    // The system has nothing for this, so a shell waits for the end of its input. That
+    // comes when this process is gone, however that happened.
+    let watcher = Command::new("/bin/sh")
+        .args(["-c", "read -r _; kill -9 \"$0\""])
+        .arg(child.id().to_string())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    Ok(Supervised {
+        child,
+        _watcher: Watcher(watcher),
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct Watcher(Child);
+
+#[cfg(target_os = "macos")]
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // Its input must not end before, or it could end an unrelated process that
+        // was given the same number.
+        if let Err(error) = self.0.kill().and_then(|()| self.0.wait()) {
+            warn!("could not stop the watcher: {error}");
+        }
+    }
 }
 
 fn free_port() -> io::Result<u16> {
